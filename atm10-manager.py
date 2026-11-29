@@ -1,3 +1,5 @@
+import base64
+import binascii
 import ctypes
 import datetime as dt
 import fcntl
@@ -15,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html.parser import HTMLParser
@@ -465,9 +468,46 @@ def dashboard(config, admin=False):
     token = secrets.token_urlsafe(32)
     dashboard_host = config.get('dashboard_host', '127.0.0.1')
     admin_host = '127.0.0.1:8766' if admin else f'{dashboard_host}:8765'
+    public_host = config.get('dashboard_public_host')
+    credentials = read(BASE / 'dashboard-auth.json')
+    salt = bytes.fromhex(credentials['salt'])
+    expected = bytes.fromhex(credentials['hash'])
+    username = credentials['username'].encode()
+    auth_slots = threading.BoundedSemaphore(2)
 
     class Handler(BaseHTTPRequestHandler):
+        def authenticate(self):
+            authorization = self.headers.get('Authorization', '')
+            scheme, _, encoded = authorization.partition(' ')
+            if scheme.lower() == 'basic' and 0 < len(encoded) <= 2048:
+                try:
+                    user, separator, password = base64.b64decode(encoded, validate=True).partition(b':')
+                except binascii.Error:
+                    separator = b''
+                if separator and secrets.compare_digest(user, username):
+                    if not auth_slots.acquire(blocking=False):
+                        self.send_error(503, 'Try again shortly')
+                        return False
+                    try:
+                        digest = hashlib.pbkdf2_hmac('sha256', password, salt, 600_000)
+                    finally:
+                        auth_slots.release()
+                    if secrets.compare_digest(digest, expected):
+                        return True
+            self.send_response(401)
+            self.send_header('WWW-Authenticate', 'Basic realm="ATM10 Dashboard", charset="UTF-8"')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return False
+
+        def tunnel_host(self):
+            return (admin and public_host and self.client_address[0] == '127.0.0.1'
+                    and self.headers.get('Host') == public_host)
+
         def can_control(self):
+            if self.tunnel_host():
+                return True
             if self.headers.get('Host') != admin_host:
                 return False
             if admin:
@@ -475,10 +515,13 @@ def dashboard(config, admin=False):
             return self.client_address[0] == config.get('dashboard_admin_client')
 
         def do_POST(self):
+            if not self.authenticate():
+                return
             if not self.can_control() or self.path != '/control':
                 self.send_error(404)
                 return
-            if self.headers.get('Host') != admin_host or self.headers.get('Origin') != 'http://' + admin_host:
+            origin = 'https://' + public_host if self.tunnel_host() else 'http://' + admin_host
+            if self.headers.get('Origin') != origin:
                 self.send_error(403)
                 return
             length = self.headers.get('Content-Length', '')
@@ -507,6 +550,8 @@ def dashboard(config, admin=False):
                 self.render(message)
 
         def do_GET(self):
+            if not self.authenticate():
+                return
             if self.path == '/console':
                 if not self.can_control():
                     self.send_error(404)
@@ -532,7 +577,7 @@ def dashboard(config, admin=False):
             if self.path != '/':
                 self.send_error(404)
                 return
-            if admin and self.headers.get('Host') != admin_host:
+            if admin and self.headers.get('Host') != admin_host and not self.tunnel_host():
                 self.send_error(403)
                 return
             self.render()

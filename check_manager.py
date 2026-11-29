@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import http.client
 import importlib.util
@@ -93,7 +94,12 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     assert (live / 'world/level.dat').read_text() == 'original'
     assert json.loads((base / 'state.json').read_text()) == state
 
-    def test_page(admin, lan_controls=False):
+    salt = bytes(32)
+    password = b'test-dashboard-password'
+    digest = manager.hashlib.pbkdf2_hmac('sha256', password, salt, 600_000)
+    (base / 'dashboard-auth.json').write_text(json.dumps(dict(username='george', salt=salt.hex(), hash=digest.hex())))
+
+    def test_page(admin, lan_controls=False, tunnel=False):
         factory = manager.ThreadingHTTPServer
         server = None
         def bind(address, handler):
@@ -104,6 +110,8 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
 
         settings = {'maintenance_start': 3, 'maintenance_end': 6, 'timezone': 'Europe/London',
                     'hang_restart': True, 'dashboard_admin_client': '127.0.0.1' if lan_controls else '192.0.2.10'}
+        if tunnel:
+            settings['dashboard_public_host'] = 'atm.example.com'
         runner = threading.Thread(target=manager.dashboard, args=(settings, admin), daemon=True)
         can_control = admin or lan_controls
         with patch.object(manager, 'ThreadingHTTPServer', bind), patch.object(manager, 'status', return_value=0), \
@@ -123,6 +131,19 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
             try:
                 conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)
                 headers = {'Host': '127.0.0.1:8766' if admin else '127.0.0.1:8765'}
+                if tunnel:
+                    headers['Host'] = settings['dashboard_public_host']
+                for method, path in [('GET', '/'), ('GET', '/console'), ('POST', '/control')]:
+                    conn.request(method, path, headers=headers)
+                    response = conn.getresponse()
+                    assert response.status == 401 and response.getheader('WWW-Authenticate')
+                    response.read()
+                headers['Authorization'] = 'Basic ' + base64.b64encode(b'george:wrong').decode()
+                conn.request('GET', '/', headers=headers)
+                response = conn.getresponse()
+                assert response.status == 401
+                response.read()
+                headers['Authorization'] = 'Basic ' + base64.b64encode(b'george:' + password).decode()
                 conn.request('GET', '/', headers=headers)
                 response = conn.getresponse()
                 body = response.read().decode()
@@ -146,7 +167,7 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 assert response.status == (403 if can_control else 404)
                 handler.assert_not_called()
                 if can_control:
-                    headers['Origin'] = 'http://' + headers['Host']
+                    headers['Origin'] = ('https://' if tunnel else 'http://') + headers['Host']
                     headers['Accept'] = 'application/json'
                     conn.request('POST', '/control', form, headers=headers)
                     response = conn.getresponse()
@@ -161,5 +182,6 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     test_page(False)
     test_page(False, lan_controls=True)
     test_page(True)
+    test_page(True, tunnel=True)
 
 print('Minecraft status, update and rollback, dashboard separation, and admin form checks passed')

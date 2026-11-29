@@ -3,8 +3,11 @@ python3 -m py_compile "$base/manager.py.new"
 
 python3 - "$base" "$live" "${1-}" <<'PY'
 import json
+import hashlib
+from getpass import getpass
 from pathlib import Path
 import re
+import secrets
 import sys
 
 base, live = map(Path, sys.argv[1:3])
@@ -17,6 +20,28 @@ loader.exec_module(manager)
 
 config_file = base / 'settings.json'
 state_file = base / 'state.json'
+auth_file = base / 'dashboard-auth.json'
+public_host = None
+if not auth_file.exists():
+    try:
+        with open('/dev/tty') as tty:
+            print('Dashboard username [george]: ', end='', flush=True)
+            username = tty.readline().strip() or 'george'
+            if not re.fullmatch(r'[A-Za-z0-9_.@-]{1,64}', username):
+                sys.exit('Use 1–64 letters, digits, or ._@- for the dashboard username.')
+            password = getpass('Dashboard password (at least 12 characters): ')
+            if len(password) < 12 or len(password.encode()) > 512 or password != getpass('Repeat dashboard password: '):
+                sys.exit('Passwords must match and meet the length requirements. Run the installer again.')
+            print('Cloudflare public hostname (optional, e.g. atm.example.com): ', end='', flush=True)
+            public_host = tty.readline().strip().lower()
+            if public_host and not re.fullmatch(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', public_host):
+                sys.exit('Enter a hostname without https://, a port, or a path.')
+    except OSError:
+        sys.exit('Run the installer from an interactive terminal to set dashboard credentials.')
+    salt = secrets.token_bytes(32)
+    digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 600_000)
+    with auth_file.open('x') as output:
+        json.dump(dict(username=username, salt=salt.hex(), hash=digest.hex()), output)
 props = manager.properties(live / 'server.properties')
 if not config_file.exists():
     config = dict(world=props.get('level-name', 'world'), port=int(props.get('server-port', 25565)),
@@ -31,6 +56,10 @@ elif (base / 'manager.py').exists():
         if legacy:
             config['dashboard_host'] = legacy[1]
             config_file.write_text(json.dumps(config, indent=2) + '\n')
+if public_host:
+    config = json.loads(config_file.read_text())
+    config['dashboard_public_host'] = public_host
+    config_file.write_text(json.dumps(config, indent=2) + '\n')
 if not state_file.exists():
     state_file.write_text(json.dumps({'version': sys.argv[3] or None}) + '\n')
 elif sys.argv[3]:

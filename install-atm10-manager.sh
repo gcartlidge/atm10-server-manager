@@ -45,6 +45,8 @@ if [[ $(loginctl show-user "$(id -un)" -p Linger --value) != yes ]]; then
 fi
 
 cat > "$base/manager.py.new" <<'ATM10_MANAGER_PYTHON'
+import base64
+import binascii
 import ctypes
 import datetime as dt
 import fcntl
@@ -62,6 +64,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html.parser import HTMLParser
@@ -512,9 +515,46 @@ def dashboard(config, admin=False):
     token = secrets.token_urlsafe(32)
     dashboard_host = config.get('dashboard_host', '127.0.0.1')
     admin_host = '127.0.0.1:8766' if admin else f'{dashboard_host}:8765'
+    public_host = config.get('dashboard_public_host')
+    credentials = read(BASE / 'dashboard-auth.json')
+    salt = bytes.fromhex(credentials['salt'])
+    expected = bytes.fromhex(credentials['hash'])
+    username = credentials['username'].encode()
+    auth_slots = threading.BoundedSemaphore(2)
 
     class Handler(BaseHTTPRequestHandler):
+        def authenticate(self):
+            authorization = self.headers.get('Authorization', '')
+            scheme, _, encoded = authorization.partition(' ')
+            if scheme.lower() == 'basic' and 0 < len(encoded) <= 2048:
+                try:
+                    user, separator, password = base64.b64decode(encoded, validate=True).partition(b':')
+                except binascii.Error:
+                    separator = b''
+                if separator and secrets.compare_digest(user, username):
+                    if not auth_slots.acquire(blocking=False):
+                        self.send_error(503, 'Try again shortly')
+                        return False
+                    try:
+                        digest = hashlib.pbkdf2_hmac('sha256', password, salt, 600_000)
+                    finally:
+                        auth_slots.release()
+                    if secrets.compare_digest(digest, expected):
+                        return True
+            self.send_response(401)
+            self.send_header('WWW-Authenticate', 'Basic realm="ATM10 Dashboard", charset="UTF-8"')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return False
+
+        def tunnel_host(self):
+            return (admin and public_host and self.client_address[0] == '127.0.0.1'
+                    and self.headers.get('Host') == public_host)
+
         def can_control(self):
+            if self.tunnel_host():
+                return True
             if self.headers.get('Host') != admin_host:
                 return False
             if admin:
@@ -522,10 +562,13 @@ def dashboard(config, admin=False):
             return self.client_address[0] == config.get('dashboard_admin_client')
 
         def do_POST(self):
+            if not self.authenticate():
+                return
             if not self.can_control() or self.path != '/control':
                 self.send_error(404)
                 return
-            if self.headers.get('Host') != admin_host or self.headers.get('Origin') != 'http://' + admin_host:
+            origin = 'https://' + public_host if self.tunnel_host() else 'http://' + admin_host
+            if self.headers.get('Origin') != origin:
                 self.send_error(403)
                 return
             length = self.headers.get('Content-Length', '')
@@ -554,6 +597,8 @@ def dashboard(config, admin=False):
                 self.render(message)
 
         def do_GET(self):
+            if not self.authenticate():
+                return
             if self.path == '/console':
                 if not self.can_control():
                     self.send_error(404)
@@ -579,7 +624,7 @@ def dashboard(config, admin=False):
             if self.path != '/':
                 self.send_error(404)
                 return
-            if admin and self.headers.get('Host') != admin_host:
+            if admin and self.headers.get('Host') != admin_host and not self.tunnel_host():
                 self.send_error(403)
                 return
             self.render()
@@ -719,8 +764,11 @@ python3 -m py_compile "$base/manager.py.new"
 
 python3 - "$base" "$live" "${1-}" <<'PY'
 import json
+import hashlib
+from getpass import getpass
 from pathlib import Path
 import re
+import secrets
 import sys
 
 base, live = map(Path, sys.argv[1:3])
@@ -733,6 +781,28 @@ loader.exec_module(manager)
 
 config_file = base / 'settings.json'
 state_file = base / 'state.json'
+auth_file = base / 'dashboard-auth.json'
+public_host = None
+if not auth_file.exists():
+    try:
+        with open('/dev/tty') as tty:
+            print('Dashboard username [george]: ', end='', flush=True)
+            username = tty.readline().strip() or 'george'
+            if not re.fullmatch(r'[A-Za-z0-9_.@-]{1,64}', username):
+                sys.exit('Use 1–64 letters, digits, or ._@- for the dashboard username.')
+            password = getpass('Dashboard password (at least 12 characters): ')
+            if len(password) < 12 or len(password.encode()) > 512 or password != getpass('Repeat dashboard password: '):
+                sys.exit('Passwords must match and meet the length requirements. Run the installer again.')
+            print('Cloudflare public hostname (optional, e.g. atm.example.com): ', end='', flush=True)
+            public_host = tty.readline().strip().lower()
+            if public_host and not re.fullmatch(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', public_host):
+                sys.exit('Enter a hostname without https://, a port, or a path.')
+    except OSError:
+        sys.exit('Run the installer from an interactive terminal to set dashboard credentials.')
+    salt = secrets.token_bytes(32)
+    digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 600_000)
+    with auth_file.open('x') as output:
+        json.dump(dict(username=username, salt=salt.hex(), hash=digest.hex()), output)
 props = manager.properties(live / 'server.properties')
 if not config_file.exists():
     config = dict(world=props.get('level-name', 'world'), port=int(props.get('server-port', 25565)),
@@ -747,6 +817,10 @@ elif (base / 'manager.py').exists():
         if legacy:
             config['dashboard_host'] = legacy[1]
             config_file.write_text(json.dumps(config, indent=2) + '\n')
+if public_host:
+    config = json.loads(config_file.read_text())
+    config['dashboard_public_host'] = public_host
+    config_file.write_text(json.dumps(config, indent=2) + '\n')
 if not state_file.exists():
     state_file.write_text(json.dumps({'version': sys.argv[3] or None}) + '\n')
 elif sys.argv[3]:

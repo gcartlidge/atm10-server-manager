@@ -24,6 +24,10 @@ The default update window is 03:00–06:00 Europe/London. You can edit the windo
 
 ## Dashboard and logs
 
+The installer prompts for a dashboard username and password on the first install or upgrade with authentication. Both dashboards, the live console, and control requests require HTTP Basic authentication. Use a unique password. The server stores only its salted password hash in `~/.local/share/atm10-manager/dashboard-auth.json`.
+
+For Cloudflare Tunnel, set the dashboard's public hostname at the installer prompt or set `dashboard_public_host` in `~/.local/share/atm10-manager/settings.json` and restart `atm10-admin.service`. If `cloudflared` runs on the Minecraft host, route that hostname to `http://127.0.0.1:8766` and leave the HTTP Host Header override blank so the dashboard can verify the public hostname. Use HTTPS in your browser. The admin listener stays on loopback. The LAN dashboard uses plain HTTP, so use the HTTPS or SSH-tunnel URL when entering credentials.
+
 Forward local port 8765 over SSH to `127.0.0.1:8765` on the server, then visit <http://127.0.0.1:8765/>. The dashboard is read-only.
 
 The admin dashboard listens separately on loopback. Forward local port 8766 to `127.0.0.1:8766` and open <http://127.0.0.1:8766/>. Use **Start**, **Stop**, or enter a Minecraft console command without the leading slash, such as `list` or `say Server maintenance in 10 minutes`. **Live console** refreshes the latest Minecraft service journal entries every two seconds. Local users on the server can also reach this loopback interface, so use it on a server with trusted local accounts.
