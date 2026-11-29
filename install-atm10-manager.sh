@@ -412,6 +412,24 @@ def check_public(state):
         save(state, public_error=f'Public update check unavailable: {error}'[:250])
 
 
+def check_result(state):
+    if state.get('public_error'):
+        return state['public_error']
+    latest = state.get('latest')
+    installed = state.get('version')
+    if not state.get('public_checked') or not latest:
+        return 'Waiting for first public check'
+    if not installed:
+        return f'Update check passed. Latest release is ATM10 {latest}. Confirm the installed version to compare.'
+    if version(installed) == version(latest):
+        return f'Update check passed. You’re up to date (ATM10 {installed}).'
+    if version(installed) > version(latest):
+        return f'Update check passed. Installed ATM10 {installed} is newer than listed release {latest}.'
+    if state.get('public_pack'):
+        return f'Update check passed. ATM10 {latest} server pack is available.'
+    return f'Update check passed. ATM10 {latest} is listed. Its server ZIP has yet to be confirmed.'
+
+
 def tick(config, check_only=False):
     with (BASE / 'manager.lock').open('a') as lock:
         try:
@@ -449,7 +467,7 @@ def tick(config, check_only=False):
         boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         first_check = state.get('checked_boot') != boot_id or not state.get('checked')
         if manual:
-            save(state, upgrade_requested=False)
+            save(state, upgrade_requested=False, message='Checking the requested upgrade.')
         if not manual and not automatic:
             interval = 900 if state.get('public_error') else 21600
             if not first_check and time.time() - state.get('last_check', 0) < interval:
@@ -528,7 +546,7 @@ def control(action, command):
         if action == 'upgrade':
             if not state.get('version'):
                 raise ValueError('Confirm the installed ATM10 version first.')
-            save(state, upgrade_requested=True, message='Manual upgrade requested. Waiting for the manager timer.')
+            save(state, upgrade_requested=True)
             return 'Upgrade queued. It will run if Minecraft is healthy and empty.'
         if action == 'stop' or (action == 'command' and command.strip().removeprefix('/').lower() in {'stop', 'minecraft:stop'}):
             stop()
@@ -665,12 +683,17 @@ def dashboard(config, admin=False):
                      'Service restarts': restarts or '0', 'Disk free': f'{disk.free / GIB:.1f} GiB'}
             metrics = ''.join(f'<article><small>{html.escape(label)}</small><strong>{html.escape(str(value))}</strong></article>'
                               for label, value in cards.items())
-            details = {'Update activity': state.get('message') or ('Public update check completed' if state.get('public_checked') else 'Waiting for first check'),
+            details = {'Update activity': check_result(state),
                        'Last update check': state.get('checked') or 'Pending',
                        'Automatic updates': 'Enabled' if config.get('auto_update', False) else 'Off',
                        'Maintenance': f"{config['maintenance_start']:02}:00–{config['maintenance_end']:02}:00 {config['timezone']}",
                        'Rollback snapshot': state.get('backup') or 'Created on first successful update',
                        'Hang recovery': 'Enabled' if config['hang_restart'] else 'Disabled'}
+            upgrade_message = state.get('message', '')
+            if state.get('upgrade_requested'):
+                details['Upgrade activity'] = 'Manual upgrade queued. Waiting for the manager timer.'
+            elif upgrade_message and not upgrade_message.startswith('Manual upgrade requested. Waiting for the manager timer.'):
+                details['Upgrade activity'] = upgrade_message
             rows = ''.join(f'<dt>{html.escape(label)}</dt><dd>{html.escape(str(value))}</dd>' for label, value in details.items())
             controls = ''
             notice = ''

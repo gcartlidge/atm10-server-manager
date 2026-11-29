@@ -99,6 +99,8 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(listing)]):
         manager.check_public(check_state)
     assert check_state['latest'] == '8.10' and check_state['public_error'] is None
+    assert 'server pack is available' in manager.check_result(check_state)
+    assert 'up to date (ATM10 8.10)' in manager.check_result(dict(check_state, version='8.10'))
     assert check_state['public_pack'] == manager.PROJECT + '/files/123'
     with patch.object(manager, 'urlopen', return_value=io.BytesIO(b'<html>Unexpected response</html>')):
         manager.check_public(check_state)
