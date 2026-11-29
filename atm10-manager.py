@@ -502,17 +502,12 @@ def dashboard(config, admin=False):
             return False
 
         def tunnel_host(self):
-            return (admin and public_host and self.client_address[0] == '127.0.0.1'
-                    and self.headers.get('Host') == public_host)
+            return public_host and self.headers.get('Host') == public_host
 
         def can_control(self):
             if self.tunnel_host():
                 return True
-            if self.headers.get('Host') != admin_host:
-                return False
-            if admin:
-                return True
-            return self.client_address[0] == config.get('dashboard_admin_client')
+            return self.headers.get('Host') == admin_host
 
         def do_POST(self):
             if not self.authenticate():

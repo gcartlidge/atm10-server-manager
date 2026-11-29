@@ -28,11 +28,11 @@ The installer prompts for a dashboard username and password on the first install
 
 For Cloudflare Tunnel, set the dashboard's public hostname at the installer prompt or set `dashboard_public_host` in `~/.local/share/atm10-manager/settings.json` and restart `atm10-admin.service`. If `cloudflared` runs on the Minecraft host, route that hostname to `http://127.0.0.1:8766` and leave the HTTP Host Header override blank so the dashboard can verify the public hostname. Use HTTPS in your browser. The admin listener stays on loopback. The LAN dashboard uses plain HTTP, so use the HTTPS or SSH-tunnel URL when entering credentials.
 
-Forward local port 8765 over SSH to `127.0.0.1:8765` on the server, then visit <http://127.0.0.1:8765/>. The dashboard is read-only.
+Port 8765 is the main dashboard. Set dashboard_host to the LAN IP for direct access. Sign in to see the controls and live console.
 
 The admin dashboard listens separately on loopback. Forward local port 8766 to `127.0.0.1:8766` and open <http://127.0.0.1:8766/>. Use **Start**, **Stop**, or enter a Minecraft console command without the leading slash, such as `list` or `say Server maintenance in 10 minutes`. **Live console** refreshes the latest Minecraft service journal entries every two seconds. Local users on the server can also reach this loopback interface, so use it on a server with trusted local accounts.
 
-To show controls on the main dashboard on a trusted LAN, set `dashboard_host` to the server's LAN IPv4 address and `dashboard_admin_client` to the managing PC's LAN IPv4 address in `~/.local/share/atm10-manager/settings.json`. Restart `atm10-dashboard.service` with `systemctl --user restart atm10-dashboard.service`, then open the dashboard using the server IP and port 8765. The service checks the direct connection's source IP and only enables controls for that client. Keep this behind your LAN firewall. This option uses plain HTTP and assumes the client IP is reserved for your PC. For remote access use the SSH tunnel.
+Cloudflare Tunnel can also point to the configured port 8765 listener. Preserve the public Host header and restart atm10-dashboard.service after changing dashboard_public_host.
 
 For upgrades, download the latest installer and run it without a version argument to retain the recorded version. Use **Stop** and **Start** once to attach the console input to an already running server. The installer preserves a configured `dashboard_host` and migrates a legacy IPv4 bind from the previous launcher. Leave the read-only dashboard on loopback unless direct LAN access is wanted.
 

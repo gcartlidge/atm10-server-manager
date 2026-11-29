@@ -113,7 +113,7 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
         if tunnel:
             settings['dashboard_public_host'] = 'atm.example.com'
         runner = threading.Thread(target=manager.dashboard, args=(settings, admin), daemon=True)
-        can_control = admin or lan_controls
+        can_control = True
         with patch.object(manager, 'ThreadingHTTPServer', bind), patch.object(manager, 'status', return_value=0), \
                 patch.object(manager, 'systemctl', return_value=type('Result', (), {'stdout': 'active'})()), \
                 patch.object(manager.subprocess, 'run', return_value=type('Journal', (), {'returncode': 0, 'stdout': 'There are 0 players\n'})()) as journal, \
@@ -183,5 +183,6 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     test_page(False, lan_controls=True)
     test_page(True)
     test_page(True, tunnel=True)
+    test_page(False, tunnel=True)
 
 print('Minecraft status, update and rollback, dashboard separation, and admin form checks passed')
