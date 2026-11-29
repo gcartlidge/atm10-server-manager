@@ -85,7 +85,7 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     assert (live / 'world/level.dat').read_text() == 'original'
     assert json.loads((base / 'state.json').read_text()) == state
 
-    def test_page(admin):
+    def test_page(admin, lan_controls=False):
         factory = manager.ThreadingHTTPServer
         server = None
         def bind(address, handler):
@@ -94,8 +94,10 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
             server = factory(('127.0.0.1', 0), handler)
             return server
 
-        runner = threading.Thread(target=manager.dashboard, args=({'maintenance_start': 3,
-            'maintenance_end': 6, 'timezone': 'Europe/London', 'hang_restart': True}, admin), daemon=True)
+        settings = {'maintenance_start': 3, 'maintenance_end': 6, 'timezone': 'Europe/London',
+                    'hang_restart': True, 'dashboard_admin_client': '127.0.0.1' if lan_controls else '192.0.2.10'}
+        runner = threading.Thread(target=manager.dashboard, args=(settings, admin), daemon=True)
+        can_control = admin or lan_controls
         with patch.object(manager, 'ThreadingHTTPServer', bind), patch.object(manager, 'status', return_value=0), \
                 patch.object(manager, 'systemctl', return_value=type('Result', (), {'stdout': 'active'})()), \
                 patch.object(manager, 'control', return_value='Command sent') as handler, \
@@ -111,21 +113,21 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 assert ready.wait(5)
             try:
                 conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)
-                headers = {'Host': '127.0.0.1:8766'}
+                headers = {'Host': '127.0.0.1:8766' if admin else '127.0.0.1:8765'}
                 conn.request('GET', '/', headers=headers)
                 response = conn.getresponse()
                 body = response.read().decode()
                 assert response.status == 200
                 token = re.search(r'name="token" value="([^"]+)"', body)
-                assert bool(token) == admin
+                assert bool(token) == can_control
                 form = urlencode({'token': token[1] if token else '', 'action': 'command', 'command': 'list'})
                 conn.request('POST', '/control', form, headers=headers)
                 response = conn.getresponse()
                 response.read()
-                assert response.status == (403 if admin else 404)
+                assert response.status == (403 if can_control else 404)
                 handler.assert_not_called()
-                if admin:
-                    headers['Origin'] = 'http://127.0.0.1:8766'
+                if can_control:
+                    headers['Origin'] = 'http://' + headers['Host']
                     conn.request('POST', '/control', form, headers=headers)
                     response = conn.getresponse()
                     assert response.status == 200 and b'Command sent' in response.read()
@@ -137,6 +139,7 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 runner.join(5)
 
     test_page(False)
+    test_page(False, lan_controls=True)
     test_page(True)
 
 print('Minecraft status, update and rollback, dashboard separation, and admin form checks passed')

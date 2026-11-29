@@ -372,11 +372,19 @@ def control(action, command):
 
 def dashboard(config, admin=False):
     token = secrets.token_urlsafe(32)
-    admin_host = '127.0.0.1:8766'
+    dashboard_host = config.get('dashboard_host', '127.0.0.1')
+    admin_host = '127.0.0.1:8766' if admin else f'{dashboard_host}:8765'
 
     class Handler(BaseHTTPRequestHandler):
+        def can_control(self):
+            if self.headers.get('Host') != admin_host:
+                return False
+            if admin:
+                return True
+            return self.client_address[0] == config.get('dashboard_admin_client')
+
         def do_POST(self):
-            if not admin or self.path != '/control':
+            if not self.can_control() or self.path != '/control':
                 self.send_error(404)
                 return
             if self.headers.get('Host') != admin_host or self.headers.get('Origin') != 'http://' + admin_host:
@@ -429,7 +437,7 @@ def dashboard(config, admin=False):
             rows = ''.join(f'<dt>{html.escape(label)}</dt><dd>{html.escape(str(value))}</dd>' for label, value in details.items())
             controls = ''
             refresh = '<meta http-equiv="refresh" content="30">'
-            if admin:
+            if self.can_control():
                 refresh = ''
                 controls = f'''<h2>Server controls</h2><article><p role="status">{html.escape(message)}</p>
 <form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="start">Start</button> <button name="action" value="stop">Stop</button> <a href="/">Refresh status</a></form>
@@ -449,7 +457,7 @@ def dashboard(config, admin=False):
         def log_message(self, *_):
             pass
 
-    address = ('127.0.0.1', 8766) if admin else (config.get('dashboard_host', '127.0.0.1'), 8765)
+    address = ('127.0.0.1', 8766) if admin else (dashboard_host, 8765)
     ThreadingHTTPServer(address, Handler).serve_forever()
 
 
