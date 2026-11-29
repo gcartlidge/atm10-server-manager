@@ -94,6 +94,18 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     assert (live / 'world/level.dat').read_text() == 'original'
     assert json.loads((base / 'state.json').read_text()) == state
 
+    check_state = {'version': '8.9', 'public_error': 'Old parser failure'}
+    listing = page.replace(b'</span>', b'</span> Latest release R 1.21.1')
+    with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(listing)]):
+        manager.check_public(check_state)
+    assert check_state['latest'] == '8.10' and check_state['public_error'] is None
+    assert check_state['public_pack'] == manager.PROJECT + '/files/123'
+    with patch.object(manager, 'urlopen', return_value=io.BytesIO(b'<html>Unexpected response</html>')):
+        manager.check_public(check_state)
+    assert 'Could not read a release version' in check_state['public_error']
+    assert check_state['public_pack'] == manager.PROJECT + '/files/123'
+    manager.save(state)
+
     salt = bytes(32)
     password = b'test-dashboard-password'
     digest = manager.hashlib.pbkdf2_hmac('sha256', password, salt, 600_000)

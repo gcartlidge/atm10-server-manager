@@ -187,7 +187,8 @@ def public_release(installed):
             if tag != 'a' or not self.href:
                 return
             link = re.fullmatch(r'(?:https://www\.curseforge\.com)?/minecraft/modpacks/all-the-mods-10/files/(\d+)', self.href)
-            if link and f'ServerFiles-{target}.zip' in [part.strip() for part in self.parts]:
+            label = ' '.join(' '.join(self.parts).split())
+            if link and re.match(rf'ServerFiles-{re.escape(target)}\.zip(?:\s|$)', label):
                 self.match = PROJECT + '/files/' + link[1]
             self.href = ''
 
@@ -355,13 +356,29 @@ def in_window(config):
     return config['maintenance_start'] <= now.hour < config['maintenance_end']
 
 
-def tick(config):
+def check_public(state):
+    save(state, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
+    try:
+        target, link = public_release(state.get('version'))
+        save(state, latest=target, public_pack=link, public_checked=True, public_error=None)
+    except (OSError, RuntimeError) as error:
+        save(state, public_error=f'Public update check unavailable: {error}'[:250])
+
+
+def tick(config, check_only=False):
     with (BASE / 'manager.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if check_only:
+                sys.exit('The manager is busy. Retry the check in a moment.')
             return
         state = read(STATE)
+        if check_only:
+            check_public(state)
+            fields = ('version', 'latest', 'public_pack', 'checked', 'public_error')
+            print(json.dumps({field: state.get(field) for field in fields}, indent=2))
+            return
         if state.get('pending'):
             recover(state)
             return
@@ -390,12 +407,8 @@ def tick(config):
             interval = 900 if state.get('public_error') else 21600
             if not first_check and time.time() - state.get('last_check', 0) < interval:
                 return
-            save(state, checked_boot=boot_id, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
-            try:
-                target, link = public_release(state.get('version'))
-                save(state, latest=target, public_pack=link, public_checked=True, public_error=None)
-            except (OSError, RuntimeError) as error:
-                save(state, public_error=f'Public update check unavailable: {error}'[:250])
+            save(state, checked_boot=boot_id)
+            check_public(state)
             return
         if (not manual and not keyfile.exists()) or not state.get('version'):
             return
@@ -718,6 +731,8 @@ if __name__ == '__main__':
         launch()
     elif action == 'tick':
         tick(read(CONFIG))
+    elif action == 'check-updates':
+        tick(read(CONFIG), check_only=True)
     elif action == 'dashboard':
         dashboard(read(CONFIG))
     elif action == 'admin':
