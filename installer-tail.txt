@@ -1,32 +1,45 @@
 ATM10_MANAGER_PYTHON
 python3 -m py_compile "$base/manager.py.new"
-mv "$base/manager.py.new" "$base/manager.py"
 
 python3 - "$base" "$live" "${1-}" <<'PY'
 import json
 from pathlib import Path
+import re
 import sys
 
 base, live = map(Path, sys.argv[1:3])
 sys.path.insert(0, str(base))
-from manager import properties
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+loader = SourceFileLoader('atm10_manager_upgrade', str(base / 'manager.py.new'))
+manager = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(manager)
 
 config_file = base / 'settings.json'
 state_file = base / 'state.json'
-props = properties(live / 'server.properties')
+props = manager.properties(live / 'server.properties')
 if not config_file.exists():
     config = dict(world=props.get('level-name', 'world'), port=int(props.get('server-port', 25565)),
                   status_host=props.get('server-ip') or '127.0.0.1', timezone='Europe/London',
                   maintenance_start=3, maintenance_end=6, hang_restart=True, preserve=[])
     config_file.write_text(json.dumps(config, indent=2) + '\n')
+elif (base / 'manager.py').exists():
+    config = json.loads(config_file.read_text())
+    if 'dashboard_host' not in config:
+        old_source = (base / 'manager.py').read_text()
+        legacy = re.search(r"ThreadingHTTPServer\(\('([0-9.]+)', 8765\), Handler\)", old_source)
+        if legacy:
+            config['dashboard_host'] = legacy[1]
+            config_file.write_text(json.dumps(config, indent=2) + '\n')
 if not state_file.exists():
     state_file.write_text(json.dumps({'version': sys.argv[3] or None}) + '\n')
 elif sys.argv[3]:
     state = json.loads(state_file.read_text())
     if not state.get('version') and not state.get('pending'):
-        from manager import save
-        save(state, version=sys.argv[3], last_check=0)
+        manager.save(state, version=sys.argv[3], last_check=0)
 PY
+
+mv "$base/manager.py.new" "$base/manager.py"
 
 if [[ ! -f "$base/curseforge.key" && -t 0 ]]; then
     read -r -s -p 'CurseForge API key (Enter to skip automatic updates for now): ' api_key
@@ -92,9 +105,23 @@ RestartSec=5s
 WantedBy=default.target
 UNIT
 
+cat > "$units/atm10-admin.service" <<'UNIT'
+[Unit]
+Description=ATM10 admin dashboard over SSH
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/atm10-manager/manager.py admin
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
+UNIT
+
 systemctl --user daemon-reload
-systemctl --user enable --now atm10.service atm10-manager.timer atm10-dashboard.service
-systemctl --user restart atm10-dashboard.service
-systemctl --user --no-pager list-units atm10.service atm10-manager.timer atm10-dashboard.service
+systemctl --user enable --now atm10.service atm10-manager.timer atm10-dashboard.service atm10-admin.service
+systemctl --user restart atm10-dashboard.service atm10-admin.service
+systemctl --user --no-pager list-units atm10.service atm10-manager.timer atm10-dashboard.service atm10-admin.service
 printf '\n%s\n' 'Follow startup with: journalctl --user -u atm10.service -f' \
-    'Dashboard: forward local port 8765 to 127.0.0.1:8765 in PuTTY, then visit http://127.0.0.1:8765/'
+    'Admin dashboard: forward local port 8766 to 127.0.0.1:8766 over SSH, then visit http://127.0.0.1:8766/' \
+    'After upgrading, use Stop then Start once on the admin dashboard to enable the Minecraft command input.'

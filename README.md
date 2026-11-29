@@ -24,6 +24,10 @@ The default update window is 03:00–06:00 Europe/London. You can edit the windo
 
 Forward local port 8765 over SSH to `127.0.0.1:8765` on the server, then visit <http://127.0.0.1:8765/>. The dashboard is read-only.
 
+The admin dashboard listens separately on loopback. Forward local port 8766 to `127.0.0.1:8766` and open <http://127.0.0.1:8766/>. Use **Start**, **Stop**, or submit a Minecraft console command such as `list` or `say Server maintenance in 10 minutes`. Command output appears in the Minecraft service journal. Local users on the server can also reach this loopback interface, so use it on a server with trusted local accounts.
+
+For upgrades, download the latest installer and run it without a version argument to retain the recorded version. Use **Stop** and **Start** once to attach the console input to an already running server. The installer preserves a configured `dashboard_host` and migrates a legacy IPv4 bind from the previous launcher. Leave the read-only dashboard on loopback unless direct LAN access is wanted.
+
 ```sh
 journalctl --user -u atm10.service -f
 journalctl --user -u atm10-manager.service -n 50

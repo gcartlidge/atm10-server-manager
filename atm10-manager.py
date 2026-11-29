@@ -7,8 +7,10 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -16,7 +18,7 @@ import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import zipfile
 from zoneinfo import ZoneInfo
 
@@ -27,6 +29,7 @@ LIVE = HOME / 'serverfiles'
 CONFIG = BASE / 'settings.json'
 STATE = BASE / 'state.json'
 UNIT = 'atm10.service'
+CONSOLE = BASE / 'minecraft.stdin'
 KEEP = {'world', 'server.properties', 'eula.txt', 'whitelist.json', 'ops.json',
         'banned-ips.json', 'banned-players.json', 'usercache.json', 'user_jvm_args.txt'}
 GIB = 1024 ** 3
@@ -331,12 +334,80 @@ def tick(config):
             raise
 
 
-def dashboard(config):
+def console(command):
+    command = command.strip().removeprefix('/')
+    if not command or len(command.encode()) > 1024 or any(ord(char) < 32 or ord(char) == 127 for char in command):
+        raise ValueError('Enter one Minecraft command, up to 1024 bytes.')
+    if not active():
+        raise ValueError('Start Minecraft before sending a command.')
+    fd = os.open(CONSOLE, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            raise ValueError('Invalid Minecraft console.')
+        os.write(fd, (command + '\n').encode())
+    finally:
+        os.close(fd)
+
+
+def control(action, command):
+    with (BASE / 'manager.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('Maintenance is in progress. Try again when it finishes.') from None
+        state = read(STATE)
+        if state.get('pending'):
+            raise ValueError('An update is awaiting rollback. Try again after recovery.')
+        if action == 'start':
+            start()
+            return 'Start requested. Watch the status above.'
+        if action == 'stop' or (action == 'command' and command.strip().removeprefix('/').lower() in {'stop', 'minecraft:stop'}):
+            stop()
+            return 'Minecraft stopped.'
+        if action == 'command':
+            console(command)
+            return 'Command sent. Its output appears in the Minecraft service log.'
+        raise ValueError('Unknown action.')
+
+
+def dashboard(config, admin=False):
+    token = secrets.token_urlsafe(32)
+    admin_host = '127.0.0.1:8766'
+
     class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if not admin or self.path != '/control':
+                self.send_error(404)
+                return
+            if self.headers.get('Host') != admin_host or self.headers.get('Origin') != 'http://' + admin_host:
+                self.send_error(403)
+                return
+            length = self.headers.get('Content-Length', '')
+            if not length.isascii() or not length.isdecimal() or len(length) > 4 or int(length) > 4096:
+                self.send_error(400)
+                return
+            try:
+                form = parse_qs(self.rfile.read(int(length)).decode(), max_num_fields=4)
+                if not secrets.compare_digest(form.get('token', [''])[0].encode(), token.encode()):
+                    self.send_error(403)
+                    return
+                message = control(form.get('action', [''])[0], form.get('command', [''])[0])
+            except ValueError as error:
+                message = str(error)
+            except (OSError, subprocess.SubprocessError):
+                message = 'The action failed. Check the Minecraft and dashboard service logs, and restart Minecraft once to enable the console after installation.'
+            self.render(message)
+
         def do_GET(self):
             if self.path != '/':
                 self.send_error(404)
                 return
+            if admin and self.headers.get('Host') != admin_host:
+                self.send_error(403)
+                return
+            self.render()
+
+        def render(self, message=''):
             state = read(STATE)
             online = status(config)
             disk = shutil.disk_usage(LIVE)
@@ -356,12 +427,21 @@ def dashboard(config):
                        'Rollback snapshot': state.get('backup') or 'Created on first successful update',
                        'Hang recovery': 'Enabled' if config['hang_restart'] else 'Disabled'}
             rows = ''.join(f'<dt>{html.escape(label)}</dt><dd>{html.escape(str(value))}</dd>' for label, value in details.items())
-            body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="30"><title>ATM10 server</title>
+            controls = ''
+            refresh = '<meta http-equiv="refresh" content="30">'
+            if admin:
+                refresh = ''
+                controls = f'''<h2>Server controls</h2><article><p role="status">{html.escape(message)}</p>
+<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="start">Start</button> <button name="action" value="stop">Stop</button> <a href="/">Refresh status</a></form>
+<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><label for="command">Minecraft command</label><input id="command" name="command" placeholder="list" maxlength="1024" required autocomplete="off"><button name="action" value="command">Run command</button></form></article>'''
+            body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{refresh}<title>ATM10 server</title>
 <style>body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui}}main{{max-width:900px;margin:8vh auto;padding:0 20px}}h1{{font-size:clamp(36px,8vw,64px);margin:0 0 25px;letter-spacing:-.06em}}h2{{margin-top:32px}}section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}article,dl{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:18px}}small,dt{{color:#a2b9a7}}strong{{display:block;margin-top:8px;color:#ceefae;font-size:24px}}dl{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}dd{{margin:0;overflow-wrap:anywhere}}@media(max-width:540px){{dl{{grid-template-columns:1fr}}dd{{margin-bottom:8px}}}}</style>
-<main><h1>ATM10 server</h1><section>{metrics}</section><h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
+<style>form{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}}button,input:not([type=hidden]){{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #64836b}}button{{color:#101813;background:#ceefae;cursor:pointer}}input:not([type=hidden]){{background:#101813;color:#e8f2e9;flex:1;min-width:140px}}a{{color:#ceefae}}</style>
+<main><h1>ATM10 server</h1><section>{metrics}</section>{controls}<h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -369,10 +449,21 @@ def dashboard(config):
         def log_message(self, *_):
             pass
 
-    ThreadingHTTPServer(('127.0.0.1', 8765), Handler).serve_forever()
+    address = ('127.0.0.1', 8766) if admin else (config.get('dashboard_host', '127.0.0.1'), 8765)
+    ThreadingHTTPServer(address, Handler).serve_forever()
 
 
 def launch():
+    try:
+        os.mkfifo(CONSOLE, 0o600)
+    except FileExistsError:
+        pass
+    fd = os.open(CONSOLE, os.O_RDWR | os.O_NOFOLLOW)
+    if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+        raise RuntimeError('Invalid Minecraft console path')
+    os.dup2(fd, 0, inheritable=True)
+    if fd != 0:
+        os.close(fd)
     if (LIVE / '.atm10-managed-release').is_file() and (LIVE / 'startserver.sh').is_file() and not (LIVE / 'run.sh').is_file():
         os.execv('/bin/bash', ['bash', str(LIVE / 'startserver.sh'), 'nogui'])
     os.execv('/bin/sh', ['sh', str(LIVE / 'run.sh'), 'nogui'])
@@ -386,3 +477,5 @@ if __name__ == '__main__':
         tick(read(CONFIG))
     elif action == 'dashboard':
         dashboard(read(CONFIG))
+    elif action == 'admin':
+        dashboard(read(CONFIG), admin=True)
