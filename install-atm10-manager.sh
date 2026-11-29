@@ -207,7 +207,7 @@ def public_release(installed):
         with open_source(Request(url, headers={'User-Agent': 'ATM10-Server-Manager'}), 20, label) as response:
             return response.read(8 * 1024 * 1024).decode('utf-8', errors='replace')
 
-    versions = re.findall(r'^##[^\n]*?\b(\d+(?:\.\d+)+)\s+-', fetch(CHANGELOG), re.M)
+    versions = re.findall(r'^##[ \t]+[^\n]*?\b(\d+(?:\.\d+)+)\b(?:\](?:\([^\n)]*\))?)?[ \t]+-', fetch(CHANGELOG), re.M)
     if not versions:
         raise RuntimeError('Could not read a release version from the official changelog')
     target = max(versions, key=version)

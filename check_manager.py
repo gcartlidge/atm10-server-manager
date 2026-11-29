@@ -20,7 +20,7 @@ spec = importlib.util.spec_from_file_location('manager', Path(__file__).with_nam
 manager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(manager)
 
-changelog = '## 📦 8.10 - 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
+changelog = '## 📦 [8.10] - 🗓️ 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
 page = b'<a href="/minecraft/modpacks/all-the-mods-10/files/123"><span>ServerFiles-8.10.zip</span></a>'
 with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(page)]):
     assert manager.public_release('8.9') == ('8.10', manager.PROJECT + '/files/123')
