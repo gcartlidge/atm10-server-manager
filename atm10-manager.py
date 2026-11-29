@@ -490,7 +490,7 @@ commandForm.addEventListener('submit', async (event) => {{
     commandButton.disabled = true;
     commandStatus.textContent = 'Sending command…';
     try {{
-        const response = await fetch(commandForm.action, {{method: 'POST', headers: {{Accept: 'application/json'}}, body: data}});
+        const response = await fetch(commandForm.getAttribute('action'), {{method: 'POST', headers: {{Accept: 'application/json'}}, body: data}});
         if (!response.ok) throw new Error('Command request failed');
         commandStatus.textContent = (await response.json()).message;
     }} catch {{
