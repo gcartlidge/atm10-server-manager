@@ -454,6 +454,28 @@ def dashboard(config, admin=False):
             self.render(message)
 
         def do_GET(self):
+            if self.path == '/console':
+                if not self.can_control():
+                    self.send_error(404)
+                    return
+                try:
+                    result = subprocess.run(['journalctl', '--user', '-u', UNIT, '-n', '120',
+                                             '--no-pager', '-o', 'short-iso'],
+                                            capture_output=True, text=True, errors='replace', timeout=5)
+                    if result.returncode:
+                        raise RuntimeError('Journal unavailable')
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    self.send_error(503, 'Minecraft journal unavailable')
+                    return
+                payload = json.dumps({'output': result.stdout[-65536:]}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             if self.path != '/':
                 self.send_error(404)
                 return
@@ -484,19 +506,44 @@ def dashboard(config, admin=False):
             rows = ''.join(f'<dt>{html.escape(label)}</dt><dd>{html.escape(str(value))}</dd>' for label, value in details.items())
             controls = ''
             refresh = '<meta http-equiv="refresh" content="30">'
+            nonce = secrets.token_urlsafe(24)
             if self.can_control():
                 refresh = ''
                 controls = f'''<h2>Server controls</h2><article><p role="status">{html.escape(message)}</p>
 <form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="start">Start</button> <button name="action" value="stop">Stop</button> <a href="/">Refresh status</a></form>
-<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><label for="command">Minecraft command</label><input id="command" name="command" placeholder="list" maxlength="1024" required autocomplete="off"><button name="action" value="command">Run command</button></form></article>'''
+<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><label for="command">Minecraft command</label><input id="command" name="command" placeholder="list" aria-describedby="command-help" maxlength="1024" required autocomplete="off"><button name="action" value="command">Run command</button></form>
+<small id="command-help">Enter commands without the leading slash, for example <code>list</code> or <code>say Hello</code>.</small></article>
+<h2>Live console</h2><article><small id="console-status" role="status">Connecting to the Minecraft journal…</small><pre id="console-output" tabindex="0" aria-label="Recent Minecraft output"></pre></article>
+<script nonce="{nonce}">
+const output = document.getElementById('console-output');
+const status = document.getElementById('console-status');
+async function refreshConsole() {{
+    try {{
+        const response = await fetch('/console', {{cache: 'no-store'}});
+        if (!response.ok) throw new Error('Console unavailable');
+        const data = await response.json();
+        const follow = output.scrollHeight - output.scrollTop - output.clientHeight < 24;
+        if (output.textContent !== data.output) {{
+            output.textContent = data.output;
+            if (follow) output.scrollTop = output.scrollHeight;
+        }}
+        status.textContent = data.output ? 'Showing the latest Minecraft journal entries' : 'Waiting for Minecraft output';
+    }} catch {{
+        status.textContent = 'Console temporarily unavailable. Retrying…';
+    }} finally {{
+        window.setTimeout(refreshConsole, 2000);
+    }}
+}}
+refreshConsole();
+</script>'''
             body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{refresh}<title>ATM10 server</title>
 <style>body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui}}main{{max-width:900px;margin:8vh auto;padding:0 20px}}h1{{font-size:clamp(36px,8vw,64px);margin:0 0 25px;letter-spacing:-.06em}}h2{{margin-top:32px}}section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}article,dl{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:18px}}small,dt{{color:#a2b9a7}}strong{{display:block;margin-top:8px;color:#ceefae;font-size:24px}}dl{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}dd{{margin:0;overflow-wrap:anywhere}}@media(max-width:540px){{dl{{grid-template-columns:1fr}}dd{{margin-bottom:8px}}}}</style>
-<style>form{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}}button,input:not([type=hidden]){{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #64836b}}button{{color:#101813;background:#ceefae;cursor:pointer}}input:not([type=hidden]){{background:#101813;color:#e8f2e9;flex:1;min-width:140px}}a{{color:#ceefae}}</style>
+<style>form{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}}button,input:not([type=hidden]){{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #64836b}}button{{color:#101813;background:#ceefae;cursor:pointer}}input:not([type=hidden]){{background:#101813;color:#e8f2e9;flex:1;min-width:140px}}a{{color:#ceefae}}pre{{height:19rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#101813;padding:12px;border-radius:6px;margin-bottom:0}}</style>
 <main><h1>ATM10 server</h1><section>{metrics}</section>{controls}<h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
-            self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header('Content-Security-Policy', f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)

@@ -100,6 +100,7 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
         can_control = admin or lan_controls
         with patch.object(manager, 'ThreadingHTTPServer', bind), patch.object(manager, 'status', return_value=0), \
                 patch.object(manager, 'systemctl', return_value=type('Result', (), {'stdout': 'active'})()), \
+                patch.object(manager.subprocess, 'run', return_value=type('Journal', (), {'returncode': 0, 'stdout': 'There are 0 players\n'})()) as journal, \
                 patch.object(manager, 'control', return_value='Command sent') as handler, \
                 patch.object(manager.shutil, 'disk_usage', return_value=type('Disk', (), {'free': manager.GIB})()):
             ready = threading.Event()
@@ -120,6 +121,16 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 assert response.status == 200
                 token = re.search(r'name="token" value="([^"]+)"', body)
                 assert bool(token) == can_control
+                assert ('without the leading slash' in body) == can_control
+                conn.request('GET', '/console', headers=headers)
+                response = conn.getresponse()
+                console_output = response.read()
+                assert response.status == (200 if can_control else 404)
+                if can_control:
+                    assert json.loads(console_output)['output'] == 'There are 0 players\n'
+                    assert journal.call_args.args[0][:4] == ['journalctl', '--user', '-u', 'atm10.service']
+                else:
+                    journal.assert_not_called()
                 form = urlencode({'token': token[1] if token else '', 'action': 'command', 'command': 'list'})
                 conn.request('POST', '/control', form, headers=headers)
                 response = conn.getresponse()

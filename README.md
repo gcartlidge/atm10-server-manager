@@ -24,7 +24,7 @@ The default update window is 03:00–06:00 Europe/London. You can edit the windo
 
 Forward local port 8765 over SSH to `127.0.0.1:8765` on the server, then visit <http://127.0.0.1:8765/>. The dashboard is read-only.
 
-The admin dashboard listens separately on loopback. Forward local port 8766 to `127.0.0.1:8766` and open <http://127.0.0.1:8766/>. Use **Start**, **Stop**, or submit a Minecraft console command such as `list` or `say Server maintenance in 10 minutes`. Command output appears in the Minecraft service journal. Local users on the server can also reach this loopback interface, so use it on a server with trusted local accounts.
+The admin dashboard listens separately on loopback. Forward local port 8766 to `127.0.0.1:8766` and open <http://127.0.0.1:8766/>. Use **Start**, **Stop**, or enter a Minecraft console command without the leading slash, such as `list` or `say Server maintenance in 10 minutes`. **Live console** refreshes the latest Minecraft service journal entries every two seconds. Local users on the server can also reach this loopback interface, so use it on a server with trusted local accounts.
 
 To show controls on the main dashboard on a trusted LAN, set `dashboard_host` to the server's LAN IPv4 address and `dashboard_admin_client` to the managing PC's LAN IPv4 address in `~/.local/share/atm10-manager/settings.json`. Restart `atm10-dashboard.service` with `systemctl --user restart atm10-dashboard.service`, then open the dashboard using the server IP and port 8765. The service checks the direct connection's source IP and only enables controls for that client. Keep this behind your LAN firewall. This option uses plain HTTP and assumes the client IP is reserved for your PC. For remote access use the SSH tunnel.
 
