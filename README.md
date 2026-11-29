@@ -16,7 +16,9 @@ Requirements include Ubuntu with systemd, Python 3, Java 21, and an existing ATM
 bash install-atm10-manager.sh <installed-ATM10-version>
 ```
 
-Supply the confirmed installed version or omit it to leave updates disabled. Enter the CurseForge API key at the hidden prompt. The installer stores it only on the server in a private file. Keep that file out of Git.
+Supply the confirmed installed version so the dashboard can compare it with new releases. The default mode checks the official GitHub changelog and public CurseForge listing every six hours and shows a notice when it finds the matching server ZIP. This mode needs no API key and never installs an update by itself.
+
+The **Try upgrade** button requires a confirmed installed version and a CurseForge API key for archive verification. Enter the key at the installer’s hidden prompt and keep the resulting server-side key file out of Git. A manual request runs on the next manager tick, outside the maintenance window if needed, and checks that Minecraft is healthy and empty before proceeding. Set `auto_update` to `true` in settings only if you want scheduled installation.
 
 The default update window is 03:00–06:00 Europe/London. You can edit the window, watchdog setting, and custom paths to preserve in `~/.local/share/atm10-manager/settings.json`. The updater checks the 1.21.1 release line. Pack-managed configuration comes from the new archive unless configured for preservation.
 

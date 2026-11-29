@@ -64,6 +64,7 @@ import sys
 import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from html.parser import HTMLParser
 from urllib.request import Request, urlopen
 from urllib.parse import parse_qs, urlparse
 import zipfile
@@ -80,6 +81,8 @@ CONSOLE = BASE / 'minecraft.stdin'
 KEEP = {'world', 'server.properties', 'eula.txt', 'whitelist.json', 'ops.json',
         'banned-ips.json', 'banned-players.json', 'usercache.json', 'user_jvm_args.txt'}
 GIB = 1024 ** 3
+PROJECT = 'https://www.curseforge.com/minecraft/modpacks/all-the-mods-10'
+CHANGELOG = 'https://raw.githubusercontent.com/AllTheMods/ATM-10/main/CHANGELOG.md'
 
 
 def read(path):
@@ -186,6 +189,47 @@ def version(value):
     return tuple(int(part) for part in value.split('.'))
 
 
+def public_release(installed):
+    def fetch(url):
+        with urlopen(Request(url, headers={'User-Agent': 'ATM10-Server-Manager'}), timeout=20) as response:
+            return response.read(8 * 1024 * 1024).decode('utf-8', errors='replace')
+
+    versions = re.findall(r'^##[^\n]*?\b(\d+(?:\.\d+)+)\s+-', fetch(CHANGELOG), re.M)
+    if not versions:
+        raise RuntimeError('Could not read a release version from the official changelog')
+    target = max(versions, key=version)
+    if installed and version(target) <= version(installed):
+        return target, None
+
+    class PackLinks(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.href = ''
+            self.parts = []
+            self.match = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == 'a':
+                self.href = dict(attrs).get('href') or ''
+                self.parts = []
+
+        def handle_data(self, data):
+            if self.href:
+                self.parts.append(data)
+
+        def handle_endtag(self, tag):
+            if tag != 'a' or not self.href:
+                return
+            link = re.fullmatch(r'(?:https://www\.curseforge\.com)?/minecraft/modpacks/all-the-mods-10/files/(\d+)', self.href)
+            if link and f'ServerFiles-{target}.zip' in [part.strip() for part in self.parts]:
+                self.match = PROJECT + '/files/' + link[1]
+            self.href = ''
+
+    parser = PackLinks()
+    parser.feed(fetch(PROJECT))
+    return target, parser.match
+
+
 def stage_pack(server, directory):
     url = server.get('downloadUrl') or ''
     parsed = urlparse(url)
@@ -286,7 +330,7 @@ def discard_release(stage):
         shutil.rmtree(folder)
 
 
-def update(state, config, target, server):
+def update(state, config, target, server, manual=False):
     if shutil.disk_usage(BASE).free < server['fileLength'] + 10 * GIB:
         raise RuntimeError('Insufficient free disk space for the pack and backups')
     folder = Path(tempfile.mkdtemp(prefix='release-', dir=BASE))
@@ -294,8 +338,8 @@ def update(state, config, target, server):
     try:
         save(state, message=f'Downloading and verifying ATM10 {target}')
         stage = stage_pack(server, folder)
-        if not in_window(config) or status(config) != 0 or not active():
-            save(state, message=f'Update {target} deferred. Server must be healthy and empty during maintenance.')
+        if (not manual and not in_window(config)) or status(config) != 0 or not active():
+            save(state, message=f'Update {target} deferred. Minecraft must be healthy and empty.')
             return
         save(state, pending={'stage': str(stage), 'target': target, 'old_inode': LIVE.stat().st_ino},
              message=f'Backing up and installing ATM10 {target}')
@@ -360,21 +404,37 @@ def tick(config):
             if responding and not state.get('seen_healthy'):
                 save(state, seen_healthy=True)
         keyfile = BASE / 'curseforge.key'
+        manual = state.get('upgrade_requested', False)
+        automatic = config.get('auto_update', False)
+        if manual:
+            save(state, upgrade_requested=False)
+        if not manual and not automatic:
+            if time.time() - state.get('last_check', 0) < 21600:
+                return
+            save(state, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
+            try:
+                target, link = public_release(state.get('version'))
+                save(state, latest=target, public_pack=link, public_checked=True, public_error=None)
+            except (OSError, RuntimeError) as error:
+                save(state, public_error=f'Public update check unavailable: {error}'[:250])
+            return
         if not keyfile.exists() or not state.get('version'):
             return
         interval = 3600 if in_window(config) else 21600
-        if time.time() - state.get('last_check', 0) < interval:
+        if not manual and time.time() - state.get('last_check', 0) < interval:
             return
         save(state, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
         try:
             target, server = release(keyfile.read_text().strip())
             save(state, latest=target)
-            if version(target) <= version(state['version']) or target == state.get('blocked'):
+            if version(target) <= version(state['version']) or (not manual and target == state.get('blocked')):
+                if manual:
+                    save(state, message='No newer verified ATM10 release found.')
                 return
-            if in_window(config) and active() and status(config) == 0:
-                update(state, config, target, server)
+            if (manual or in_window(config)) and active() and status(config) == 0:
+                update(state, config, target, server, manual=manual)
             else:
-                save(state, message=f'ATM10 {target} available. Waiting for an empty server during maintenance.')
+                save(state, message=f'ATM10 {target} available. Minecraft must be healthy and empty to upgrade.')
         except Exception as error:
             failure = str(error) if isinstance(error, (RuntimeError, OSError)) else type(error).__name__
             save(state, message=f"{state.get('message', 'Update check')}. Error: {failure}"[:350])
@@ -408,6 +468,11 @@ def control(action, command):
         if action == 'start':
             start()
             return 'Start requested. Watch the status above.'
+        if action == 'upgrade':
+            if not state.get('version') or not (BASE / 'curseforge.key').is_file():
+                raise ValueError('A confirmed installed version and a CurseForge API key are required to verify the download.')
+            save(state, upgrade_requested=True, message='Manual upgrade requested. Waiting for the manager timer.')
+            return 'Upgrade queued. It will run if Minecraft is healthy and empty.'
         if action == 'stop' or (action == 'command' and command.strip().removeprefix('/').lower() in {'stop', 'minecraft:stop'}):
             stop()
             return 'Minecraft stopped.'
@@ -508,16 +573,27 @@ def dashboard(config, admin=False):
                               for label, value in cards.items())
             details = {'Update activity': state.get('message') or 'Waiting for first check',
                        'Last CurseForge check': state.get('checked') or 'Pending',
-                       'Automatic updates': 'Enabled' if state.get('version') and (BASE / 'curseforge.key').is_file() else 'Awaiting API key and installed version',
+                       'Automatic updates': 'Enabled' if config.get('auto_update', False) else 'Off',
                        'Maintenance': f"{config['maintenance_start']:02}:00–{config['maintenance_end']:02}:00 {config['timezone']}",
                        'Rollback snapshot': state.get('backup') or 'Created on first successful update',
                        'Hang recovery': 'Enabled' if config['hang_restart'] else 'Disabled'}
             rows = ''.join(f'<dt>{html.escape(label)}</dt><dd>{html.escape(str(value))}</dd>' for label, value in details.items())
             controls = ''
+            notice = ''
+            if state.get('public_error'):
+                notice = f"<p role='status'>{html.escape(state['public_error'])}</p>"
+            elif state.get('public_pack') and state.get('latest') and (not state.get('version') or version(state['latest']) > version(state['version'])):
+                notice = f"<p role='status'>ATM10 {html.escape(state['latest'])} server pack available. <a href='{html.escape(state['public_pack'], quote=True)}'>View on CurseForge</a></p>"
+            elif state.get('public_checked') and state.get('version') and version(state['latest']) > version(state['version']):
+                notice = '<p role="status">A newer version is listed in the changelog. Waiting to confirm its server ZIP on CurseForge.</p>'
             refresh = '<meta http-equiv="refresh" content="30">'
             nonce = secrets.token_urlsafe(24)
             if self.can_control():
                 refresh = ''
+                if state.get('version') and (BASE / 'curseforge.key').is_file():
+                    notice += f'<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="upgrade">Try upgrade</button></form>'
+                else:
+                    notice += '<p><button disabled>Try upgrade</button> <small>Requires a CurseForge API key and a confirmed installed version.</small></p>'
                 controls = f'''<h2>Server controls</h2><article><p id="command-status" role="status">{html.escape(message)}</p>
 <form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="start">Start</button> <button name="action" value="stop">Stop</button> <a href="/">Refresh status</a></form>
 <form id="command-form" method="post" action="/control"><input type="hidden" name="token" value="{token}"><label for="command">Minecraft command</label><input id="command" name="command" placeholder="list" aria-describedby="command-help" maxlength="1024" required autocomplete="off"><button name="action" value="command">Run command</button></form>
@@ -568,7 +644,7 @@ refreshConsole();
             body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{refresh}<title>ATM10 server</title>
 <style>body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui}}main{{max-width:900px;margin:8vh auto;padding:0 20px}}h1{{font-size:clamp(36px,8vw,64px);margin:0 0 25px;letter-spacing:-.06em}}h2{{margin-top:32px}}section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}article,dl{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:18px}}small,dt{{color:#a2b9a7}}strong{{display:block;margin-top:8px;color:#ceefae;font-size:24px}}dl{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}dd{{margin:0;overflow-wrap:anywhere}}@media(max-width:540px){{dl{{grid-template-columns:1fr}}dd{{margin-bottom:8px}}}}</style>
 <style>form{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}}button,input:not([type=hidden]){{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #64836b}}button{{color:#101813;background:#ceefae;cursor:pointer}}input:not([type=hidden]){{background:#101813;color:#e8f2e9;flex:1;min-width:140px}}a{{color:#ceefae}}pre{{height:19rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#101813;padding:12px;border-radius:6px;margin-bottom:0}}</style>
-<main><h1>ATM10 server</h1><section>{metrics}</section>{controls}<h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
+<main><h1>ATM10 server</h1><section>{metrics}</section>{notice}{controls}<h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
