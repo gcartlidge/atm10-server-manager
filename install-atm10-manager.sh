@@ -69,6 +69,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html.parser import HTMLParser
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 import zipfile
 from zoneinfo import ZoneInfo
@@ -171,10 +172,18 @@ def properties(path):
                 if '=' in line and not line.lstrip().startswith('#'))
 
 
+def open_source(request, timeout, label):
+    try:
+        return urlopen(request, timeout=timeout)
+    except HTTPError as error:
+        error.close()
+        raise RuntimeError(f'{label} returned HTTP {error.code}') from None
+
+
 def release(key):
     def api(suffix):
         url = 'https://api.curseforge.com/v1/mods/925200/files' + suffix
-        with urlopen(Request(url, headers={'x-api-key': key, 'Accept': 'application/json'}), timeout=25) as response:
+        with open_source(Request(url, headers={'x-api-key': key, 'Accept': 'application/json'}), 25, 'CurseForge API') as response:
             return json.load(response)['data']
 
     files = api('?gameVersion=1.21.1&pageSize=50')
@@ -194,7 +203,8 @@ def version(value):
 
 def public_release(installed):
     def fetch(url):
-        with urlopen(Request(url, headers={'User-Agent': 'ATM10-Server-Manager'}), timeout=20) as response:
+        label = 'ATM10 GitHub changelog' if url == CHANGELOG else 'Public CurseForge listing'
+        with open_source(Request(url, headers={'User-Agent': 'ATM10-Server-Manager'}), 20, label) as response:
             return response.read(8 * 1024 * 1024).decode('utf-8', errors='replace')
 
     versions = re.findall(r'^##[^\n]*?\b(\d+(?:\.\d+)+)\s+-', fetch(CHANGELOG), re.M)
@@ -249,7 +259,7 @@ def stage_pack(server, directory):
     request = Request(url)
     if key := server.get('api_key'):
         request.add_unredirected_header('x-api-key', key)
-    with urlopen(request, timeout=60) as response, archive.open('wb') as file:
+    with open_source(request, 60, 'CurseForge ZIP download') as response, archive.open('wb') as file:
         while chunk := response.read(1024 * 1024):
             count += len(chunk)
             if count > server['fileLength']:
@@ -446,7 +456,12 @@ def tick(config):
                 target, server = release(key)
                 server['api_key'] = key
             else:
-                target, link = public_release(state['version'])
+                try:
+                    target, link = public_release(state['version'])
+                except (RuntimeError, OSError):
+                    target, link = state.get('latest'), state.get('public_pack')
+                    if not target or not link or not (BASE / 'incoming' / f'ServerFiles-{target}.zip').is_file():
+                        raise
                 if version(target) <= version(state['version']):
                     save(state, message='No newer ATM10 release found.')
                     return
@@ -466,7 +481,7 @@ def tick(config):
                 save(state, message=f'ATM10 {target} available. Minecraft must be healthy and empty to upgrade.')
         except Exception as error:
             failure = str(error) if isinstance(error, (RuntimeError, OSError)) else type(error).__name__
-            save(state, message=f"{state.get('message', 'Update check')}. Error: {failure}"[:350])
+            save(state, message=f'Upgrade failed. {failure}'[:350])
             raise
 
 
