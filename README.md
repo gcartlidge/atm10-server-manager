@@ -1,0 +1,36 @@
+# ATM10 Server Manager
+
+An independent Ubuntu utility for self-hosted All the Mods 10 servers. It manages an existing installation at `~/serverfiles` using systemd user services.
+
+- Starts Minecraft on boot and retries after crashes.
+- Checks the Minecraft status endpoint and attempts graceful recovery when replies stop.
+- Uses the authenticated CurseForge REST API to find the official server pack associated with an ATM10 release (project 925200).
+- In a maintenance window, waits for an empty server, verifies the pack archive, preserves the world and server settings, and rolls back failed startups.
+- Keeps the two most recent pre-update snapshots and serves a loopback-only status dashboard.
+
+## Install
+
+Requirements include Ubuntu with systemd, Python 3, Java 21, and an existing ATM10 server with `run.sh`. The account needs permission to enable systemd user lingering. Stop any manually running Minecraft process before installation.
+
+```sh
+bash install-atm10-manager.sh <installed-ATM10-version>
+```
+
+Supply the confirmed installed version or omit it to leave updates disabled. Enter the CurseForge API key at the hidden prompt. The installer stores it only on the server in a private file. Keep that file out of Git.
+
+The default update window is 03:00–06:00 Europe/London. You can edit the window, watchdog setting, and custom paths to preserve in `~/.local/share/atm10-manager/settings.json`. The updater checks the 1.21.1 release line. Pack-managed configuration comes from the new archive unless configured for preservation.
+
+## Dashboard and logs
+
+Forward local port 8765 over SSH to `127.0.0.1:8765` on the server, then visit <http://127.0.0.1:8765/>. The dashboard is read-only.
+
+```sh
+journalctl --user -u atm10.service -f
+journalctl --user -u atm10-manager.service -n 50
+```
+
+## Development
+
+Run `python3 build_installer.py` to regenerate the standalone installer and `python3 check_manager.py` to exercise the Minecraft status protocol and simulated backup and rollback flows.
+
+This project is independent of CurseForge, Mojang, and the ATM team.
