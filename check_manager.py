@@ -139,9 +139,10 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 handler.assert_not_called()
                 if can_control:
                     headers['Origin'] = 'http://' + headers['Host']
+                    headers['Accept'] = 'application/json'
                     conn.request('POST', '/control', form, headers=headers)
                     response = conn.getresponse()
-                    assert response.status == 200 and b'Command sent' in response.read()
+                    assert response.status == 200 and json.loads(response.read()) == {'message': 'Command sent'}
                     handler.assert_called_once_with('command', 'list')
                 conn.close()
             finally:

@@ -404,7 +404,16 @@ def dashboard(config, admin=False):
                 message = str(error)
             except (OSError, subprocess.SubprocessError):
                 message = 'The action failed. Check the Minecraft and dashboard service logs, and restart Minecraft once to enable the console after installation.'
-            self.render(message)
+            if self.headers.get('Accept') == 'application/json':
+                payload = json.dumps({'message': message}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.render(message)
 
         def do_GET(self):
             if self.path == '/console':
@@ -462,14 +471,34 @@ def dashboard(config, admin=False):
             nonce = secrets.token_urlsafe(24)
             if self.can_control():
                 refresh = ''
-                controls = f'''<h2>Server controls</h2><article><p role="status">{html.escape(message)}</p>
+                controls = f'''<h2>Server controls</h2><article><p id="command-status" role="status">{html.escape(message)}</p>
 <form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="start">Start</button> <button name="action" value="stop">Stop</button> <a href="/">Refresh status</a></form>
-<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><label for="command">Minecraft command</label><input id="command" name="command" placeholder="list" aria-describedby="command-help" maxlength="1024" required autocomplete="off"><button name="action" value="command">Run command</button></form>
+<form id="command-form" method="post" action="/control"><input type="hidden" name="token" value="{token}"><label for="command">Minecraft command</label><input id="command" name="command" placeholder="list" aria-describedby="command-help" maxlength="1024" required autocomplete="off"><button name="action" value="command">Run command</button></form>
 <small id="command-help">Enter commands without the leading slash, for example <code>list</code> or <code>say Hello</code>.</small></article>
 <h2>Live console</h2><article><small id="console-status" role="status">Connecting to the Minecraft journal…</small><pre id="console-output" tabindex="0" aria-label="Recent Minecraft output"></pre></article>
 <script nonce="{nonce}">
 const output = document.getElementById('console-output');
 const status = document.getElementById('console-status');
+const commandForm = document.getElementById('command-form');
+const commandStatus = document.getElementById('command-status');
+const commandButton = commandForm.querySelector('button');
+commandForm.addEventListener('submit', async (event) => {{
+    event.preventDefault();
+    if (commandButton.disabled) return;
+    const data = new URLSearchParams(new FormData(commandForm));
+    data.set('action', 'command');
+    commandButton.disabled = true;
+    commandStatus.textContent = 'Sending command…';
+    try {{
+        const response = await fetch(commandForm.action, {{method: 'POST', headers: {{Accept: 'application/json'}}, body: data}});
+        if (!response.ok) throw new Error('Command request failed');
+        commandStatus.textContent = (await response.json()).message;
+    }} catch {{
+        commandStatus.textContent = 'No response received. Check the live console before retrying.';
+    }} finally {{
+        commandButton.disabled = false;
+    }}
+}});
 async function refreshConsole() {{
     try {{
         const response = await fetch('/console', {{cache: 'no-store'}});
