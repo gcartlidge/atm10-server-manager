@@ -1,0 +1,85 @@
+import contextlib
+import importlib.util
+import json
+from pathlib import Path
+import socket
+import sys
+from tempfile import TemporaryDirectory
+import threading
+from types import ModuleType
+from unittest.mock import patch
+
+if sys.platform == 'win32':
+    sys.modules['fcntl'] = ModuleType('fcntl')
+spec = importlib.util.spec_from_file_location('manager', Path(__file__).with_name('atm10-manager.py'))
+manager = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(manager)
+
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+
+    def reply():
+        with listener.accept()[0] as conn, conn.makefile('rb') as stream:
+            size = manager.read_varint(stream)
+            assert stream.read(size)[0] == 0
+            assert stream.read(2) == b'\x01\x00'
+            data = b'{"players":{"online":2}}'
+            packet = b'\x00' + manager.varint(len(data)) + data
+            conn.sendall(manager.varint(len(packet)) + packet)
+
+    thread = threading.Thread(target=reply)
+    thread.start()
+    assert manager.players(port=port) == 2
+    thread.join(3)
+
+with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
+    root = Path(temp)
+    live = root / 'live'
+    base = root / 'base'
+    live.mkdir()
+    base.mkdir()
+    (live / 'world').mkdir()
+    (live / 'world/level.dat').write_text('original')
+    config = dict(world='world', preserve=[])
+    for name, obj in dict(LIVE=live, BASE=base, STATE=base / 'state.json', sync_dir=lambda _: None,
+                          active=lambda: True, in_window=lambda _: True, systemctl=lambda *a, **k: None,
+                          stop=lambda: None, start=lambda: None).items():
+        stack.enter_context(patch.object(manager, name, obj))
+
+    def exchange(first, second):
+        intermediate = root / 'exchange'
+        first.rename(intermediate)
+        second.rename(first)
+        intermediate.rename(second)
+
+    def stage_pack(_, directory):
+        stage = directory / 'server'
+        stage.mkdir()
+        (stage / 'run.sh').touch()
+        return stage
+
+    for name, obj in dict(exchange=exchange, stage_pack=stage_pack).items():
+        stack.enter_context(patch.object(manager, name, obj))
+    stack.enter_context(patch.object(manager.subprocess, 'run'))
+    stack.enter_context(patch.object(manager.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 500 * manager.GIB})()))
+    stack.enter_context(patch.object(manager.time, 'sleep'))
+    state = {'version': '8.6'}
+    with patch.object(manager, 'status', return_value=0):
+        manager.update(state, config, '8.7', {'fileLength': 0})
+    assert state['version'] == '8.7'
+    assert (Path(state['backup']) / 'world/level.dat').read_text() == 'original'
+    assert (live / 'world/level.dat').read_text() == 'original'
+    with patch.object(manager, 'status', side_effect=[0] + [None] * 60):
+        try:
+            manager.update(state, config, '8.8', {'fileLength': 0})
+        except RuntimeError as error:
+            assert 'startup checks' in str(error)
+        else:
+            raise AssertionError('Failure should propagate after rollback')
+    assert state['version'] == '8.7' and state['blocked'] == '8.8' and not state['pending']
+    assert (live / 'world/level.dat').read_text() == 'original'
+    assert json.loads((base / 'state.json').read_text()) == state
+
+print('Minecraft socket status, staged update, backup, and rollback checks passed')

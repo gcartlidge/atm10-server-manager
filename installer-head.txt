@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+if [[ $(id -u) == 0 ]]; then
+    printf '%s\n' 'Run this installer as the Minecraft server user, without sudo.' >&2
+    exit 1
+fi
+
+for command in python3 java systemctl loginctl ss; do
+    command -v "$command" >/dev/null || { printf 'Missing command: %s\n' "$command" >&2; exit 1; }
+done
+
+base="$HOME/.local/share/atm10-manager"
+units="$HOME/.config/systemd/user"
+live="$HOME/serverfiles"
+test -d "$live" && test ! -L "$live" && test -f "$live/run.sh" && test -f "$live/server.properties" || {
+    printf '%s\n' 'Expected the existing ATM10 installation at ~/serverfiles.' >&2
+    exit 1
+}
+
+if [[ $(systemctl show atm10.service -p LoadState --value) != not-found ]]; then
+    printf '%s\n' 'A system-wide atm10.service already exists. Ask for migration instructions before running this installer.' >&2
+    exit 1
+fi
+systemctl --user show-environment >/dev/null
+if [[ -n $(ss -H -ltn 'sport = :25565') ]] && ! systemctl --user is-active --quiet atm10.service; then
+    printf '%s\n' 'Port 25565 is already in use. Type stop in the manual Minecraft console, wait for saves, then rerun this installer.' >&2
+    exit 1
+fi
+
+if [[ ${1-} && ! ${1-} =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+    printf '%s\n' 'Usage: bash install-atm10-manager.sh [confirmed-installed-ATM10-version]' >&2
+    exit 1
+fi
+
+mkdir -p "$base" "$units"
+test "$(stat -c '%d' "$base")" = "$(stat -c '%d' "$live")" || {
+    printf '%s\n' 'The server and update storage must be on the same filesystem.' >&2
+    exit 1
+}
+
+if [[ $(loginctl show-user "$(id -un)" -p Linger --value) != yes ]]; then
+    sudo loginctl enable-linger "$(id -un)"
+fi
+
+cat > "$base/manager.py.new" <<'ATM10_MANAGER_PYTHON'

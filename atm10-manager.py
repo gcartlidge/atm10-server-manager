@@ -1,0 +1,388 @@
+import ctypes
+import datetime as dt
+import fcntl
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request, urlopen
+from urllib.parse import urlparse
+import zipfile
+from zoneinfo import ZoneInfo
+
+
+HOME = Path.home()
+BASE = HOME / '.local/share/atm10-manager'
+LIVE = HOME / 'serverfiles'
+CONFIG = BASE / 'settings.json'
+STATE = BASE / 'state.json'
+UNIT = 'atm10.service'
+KEEP = {'world', 'server.properties', 'eula.txt', 'whitelist.json', 'ops.json',
+        'banned-ips.json', 'banned-players.json', 'usercache.json', 'user_jvm_args.txt'}
+GIB = 1024 ** 3
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def save(state, **changes):
+    state.update(changes)
+    with tempfile.NamedTemporaryFile(mode='w', dir=BASE, delete=False) as output:
+        json.dump(state, output)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(output.name, STATE)
+    sync_dir(BASE)
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def systemctl(*args, check=True):
+    return subprocess.run(['systemctl', '--user', *args], check=check,
+                          capture_output=True, text=True, timeout=390)
+
+
+def active():
+    return systemctl('is-active', UNIT, check=False).stdout.strip() == 'active'
+
+
+def varint(number):
+    result = bytearray()
+    while number > 127:
+        result.append((number & 127) | 128)
+        number >>= 7
+    result.append(number)
+    return bytes(result)
+
+
+def read_varint(stream):
+    number = 0
+    for offset in range(0, 35, 7):
+        data = stream.read(1)
+        if not data:
+            raise ValueError('Unexpected EOF')
+        number |= (data[0] & 127) << offset
+        if data[0] < 128:
+            return number
+    raise ValueError('Invalid VarInt')
+
+
+def players(address='127.0.0.1', port=25565):
+    with socket.create_connection((address, port), timeout=4) as connection:
+        connection.settimeout(4)
+        host = address.encode()
+        handshake = b'\x00' + varint(767) + varint(len(host)) + host + struct.pack('>H', port) + b'\x01'
+        connection.sendall(varint(len(handshake)) + handshake + b'\x01\x00')
+        with connection.makefile('rb') as stream:
+            size = read_varint(stream)
+            if size > 2_000_000 or read_varint(stream) != 0:
+                raise ValueError('Invalid status packet')
+            payload = read_varint(stream)
+            if payload > size:
+                raise ValueError('Invalid status payload')
+            online = json.loads(stream.read(payload))['players']['online']
+            if type(online) is not int or online < 0:
+                raise ValueError('Invalid player count')
+            return online
+
+
+def status(config):
+    try:
+        return players(config['status_host'], config['port'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def properties(path):
+    return dict(line.split('=', 1) for line in path.read_text().splitlines()
+                if '=' in line and not line.lstrip().startswith('#'))
+
+
+def release(key):
+    def api(suffix):
+        url = 'https://api.curseforge.com/v1/mods/925200/files' + suffix
+        with urlopen(Request(url, headers={'x-api-key': key, 'Accept': 'application/json'}), timeout=25) as response:
+            return json.load(response)['data']
+
+    files = api('?gameVersion=1.21.1&pageSize=50')
+    for entry in sorted(files, key=lambda file: file['fileDate'], reverse=True):
+        if entry.get('releaseType') != 1 or not entry.get('serverPackFileId'):
+            continue
+        server = api('/' + str(int(entry['serverPackFileId'])))
+        match = re.fullmatch(r'ServerFiles-(\d+(?:\.\d+)+)\.zip', server['fileName'], re.I)
+        if match and server.get('isServerPack') and server.get('releaseType') == 1:
+            return match[1], server
+    raise RuntimeError('No matching ATM10 server pack found in the CurseForge response')
+
+
+def version(value):
+    return tuple(int(part) for part in value.split('.'))
+
+
+def stage_pack(server, directory):
+    url = server.get('downloadUrl') or ''
+    parsed = urlparse(url)
+    if parsed.scheme != 'https' or parsed.hostname not in {'edge.forgecdn.net', 'mediafilez.forgecdn.net', 'media.forgecdn.net'}:
+        raise RuntimeError('CurseForge did not supply a supported HTTPS download URL')
+    expected = next((item['value'] for item in server['hashes'] if item['algo'] == 1), None)
+    if not expected:
+        raise RuntimeError('CurseForge did not supply a SHA-1 checksum')
+    archive = directory / 'pack.zip'
+    digest = hashlib.sha1()
+    count = 0
+    with urlopen(url, timeout=60) as response, archive.open('wb') as file:
+        while chunk := response.read(1024 * 1024):
+            count += len(chunk)
+            if count > server['fileLength']:
+                raise RuntimeError('Download exceeded advertised size')
+            file.write(chunk)
+            digest.update(chunk)
+    if count != server['fileLength'] or digest.hexdigest().lower() != expected.lower():
+        raise RuntimeError('Server archive failed size or checksum verification')
+    stage = directory / 'server'
+    stage.mkdir()
+    with zipfile.ZipFile(archive) as pack:
+        if shutil.disk_usage(BASE).free < sum(item.file_size for item in pack.infolist()) + 8 * GIB:
+            raise RuntimeError('Insufficient disk space for staging and the world copy')
+        for item in pack.infolist():
+            path = Path(item.filename)
+            if path.is_absolute() or '..' in path.parts or '\\' in item.filename:
+                raise RuntimeError('Unsafe path in server archive')
+        pack.extractall(stage)
+    archive.unlink()
+    if not (stage / 'startserver.sh').is_file() and not (stage / 'run.sh').is_file():
+        raise RuntimeError('Cannot find a supported server launcher in the archive')
+    if not (stage / 'mods').is_dir():
+        raise RuntimeError('Cannot find the mods directory in the archive')
+    return stage
+
+
+def carry_over(stage, config):
+    paths = (KEEP - {'world'}) | {config['world']} | set(config['preserve'])
+    for name in sorted(paths):
+        if not name or Path(name).is_absolute() or '..' in Path(name).parts or name == '.':
+            raise RuntimeError('Invalid preserve path')
+        src, dst = LIVE / name, stage / name
+        if src.is_symlink():
+            raise RuntimeError(f'Preserved path is a symlink: {name}')
+        if src.is_dir():
+            if dst.exists():
+                raise RuntimeError(f'Pack already contains preserved directory: {name}')
+            shutil.copytree(src, dst, symlinks=True)
+        elif src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+
+def exchange(first, second):
+    libc = ctypes.CDLL(None, use_errno=True)
+    result = libc.renameat2(-100, os.fsencode(first), -100, os.fsencode(second), 2)
+    if result:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+    sync_dir(first.parent)
+    sync_dir(second.parent)
+
+
+def stop():
+    systemctl('stop', UNIT)
+    props = systemctl('show', '-p', 'ControlGroup', '--value', UNIT).stdout.strip()
+    if props.startswith('/'):
+        tasks = Path('/sys/fs/cgroup' + props) / 'cgroup.procs'
+        if tasks.exists() and tasks.read_text().strip():
+            raise RuntimeError('Minecraft processes are still in the service control group')
+
+
+def start():
+    systemctl('reset-failed', UNIT, check=False)
+    systemctl('start', UNIT)
+
+
+def recover(state):
+    pending = state['pending']
+    previous = Path(pending['stage'])
+    if LIVE.stat().st_ino != pending['old_inode']:
+        if previous.stat().st_ino != pending['old_inode']:
+            raise RuntimeError('Cannot identify the previous instance for rollback')
+        stop()
+        exchange(LIVE, previous)
+    if not active():
+        start()
+    save(state, pending=None, blocked=pending['target'], failures=0,
+         message=f"Rolled back attempted update to {pending['target']}")
+    discard_release(previous)
+
+
+def discard_release(stage):
+    folder = stage.parent
+    if stage.name == 'server' and folder.parent == BASE and folder.name.startswith('release-'):
+        shutil.rmtree(folder)
+
+
+def update(state, config, target, server):
+    if shutil.disk_usage(BASE).free < server['fileLength'] + 10 * GIB:
+        raise RuntimeError('Insufficient free disk space for the pack and backups')
+    folder = Path(tempfile.mkdtemp(prefix='release-', dir=BASE))
+    preserve_folder = False
+    try:
+        save(state, message=f'Downloading and verifying ATM10 {target}')
+        stage = stage_pack(server, folder)
+        if not in_window(config) or status(config) != 0 or not active():
+            save(state, message=f'Update {target} deferred. Server must be healthy and empty during maintenance.')
+            return
+        save(state, pending={'stage': str(stage), 'target': target, 'old_inode': LIVE.stat().st_ino},
+             message=f'Backing up and installing ATM10 {target}')
+        preserve_folder = True
+        try:
+            stop()
+            carry_over(stage, config)
+            (stage / '.atm10-managed-release').touch()
+            subprocess.run(['sync', '-f', str(stage)], check=True, timeout=300)
+            exchange(LIVE, stage)
+            start()
+            for _ in range(60):
+                if active() and status(config) is not None:
+                    time.sleep(20)
+                    if active() and status(config) is not None:
+                        backups = [str(stage), *state.get('backups', [])]
+                        save(state, version=target, backup=str(stage), backups=backups[:2], pending=None, blocked=None,
+                             failures=0, message=f'ATM10 {target} installed and responding')
+                        for expired in backups[2:]:
+                            try:
+                                discard_release(Path(expired))
+                            except OSError as error:
+                                print(f'Backup cleanup failed: {error}', file=sys.stderr)
+                        return
+                time.sleep(10)
+            raise RuntimeError('Updated server failed its startup checks')
+        except Exception:
+            recover(state)
+            raise
+    finally:
+        if not preserve_folder:
+            shutil.rmtree(folder)
+
+
+def in_window(config):
+    now = dt.datetime.now(ZoneInfo(config['timezone']))
+    return config['maintenance_start'] <= now.hour < config['maintenance_end']
+
+
+def tick(config):
+    with (BASE / 'manager.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        state = read(STATE)
+        if state.get('pending'):
+            recover(state)
+            return
+        if active():
+            uptime = systemctl('show', '-p', 'ActiveEnterTimestampMonotonic', '--value', UNIT).stdout.strip()
+            age = time.clock_gettime(time.CLOCK_MONOTONIC) - int(uptime or '0') / 1e6
+            responding = status(config) is not None
+            failures = 0 if responding or age < 600 else state.get('failures', 0) + 1
+            save(state, failures=failures)
+            if config['hang_restart'] and failures >= 4 and state.get('seen_healthy'):
+                if time.time() - state.get('last_watchdog', 0) >= 3600:
+                    save(state, failures=0, last_watchdog=time.time(), message='Watchdog restarted an unresponsive server')
+                    stop()
+                    start()
+                return
+            if responding and not state.get('seen_healthy'):
+                save(state, seen_healthy=True)
+        keyfile = BASE / 'curseforge.key'
+        if not keyfile.exists() or not state.get('version'):
+            return
+        interval = 3600 if in_window(config) else 21600
+        if time.time() - state.get('last_check', 0) < interval:
+            return
+        save(state, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
+        try:
+            target, server = release(keyfile.read_text().strip())
+            save(state, latest=target)
+            if version(target) <= version(state['version']) or target == state.get('blocked'):
+                return
+            if in_window(config) and active() and status(config) == 0:
+                update(state, config, target, server)
+            else:
+                save(state, message=f'ATM10 {target} available. Waiting for an empty server during maintenance.')
+        except Exception as error:
+            failure = str(error) if isinstance(error, (RuntimeError, OSError)) else type(error).__name__
+            save(state, message=f"{state.get('message', 'Update check')}. Error: {failure}"[:350])
+            raise
+
+
+def dashboard(config):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != '/':
+                self.send_error(404)
+                return
+            state = read(STATE)
+            online = status(config)
+            disk = shutil.disk_usage(LIVE)
+            service = systemctl('is-active', UNIT, check=False).stdout.strip()
+            restarts = systemctl('show', '-p', 'NRestarts', '--value', UNIT).stdout.strip()
+            cards = {'Minecraft': 'Responding' if online is not None else service.title(),
+                     'Players online': online if online is not None else 'Unavailable',
+                     'Installed ATM10': state.get('version') or 'Unconfirmed',
+                     'Latest release': state.get('latest') or 'Unchecked',
+                     'Service restarts': restarts or '0', 'Disk free': f'{disk.free / GIB:.1f} GiB'}
+            metrics = ''.join(f'<article><small>{html.escape(label)}</small><strong>{html.escape(str(value))}</strong></article>'
+                              for label, value in cards.items())
+            details = {'Update activity': state.get('message') or 'Waiting for first check',
+                       'Last CurseForge check': state.get('checked') or 'Pending',
+                       'Automatic updates': 'Enabled' if state.get('version') and (BASE / 'curseforge.key').is_file() else 'Awaiting API key and installed version',
+                       'Maintenance': f"{config['maintenance_start']:02}:00–{config['maintenance_end']:02}:00 {config['timezone']}",
+                       'Rollback snapshot': state.get('backup') or 'Created on first successful update',
+                       'Hang recovery': 'Enabled' if config['hang_restart'] else 'Disabled'}
+            rows = ''.join(f'<dt>{html.escape(label)}</dt><dd>{html.escape(str(value))}</dd>' for label, value in details.items())
+            body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="30"><title>ATM10 server</title>
+<style>body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui}}main{{max-width:900px;margin:8vh auto;padding:0 20px}}h1{{font-size:clamp(36px,8vw,64px);margin:0 0 25px;letter-spacing:-.06em}}h2{{margin-top:32px}}section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}article,dl{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:18px}}small,dt{{color:#a2b9a7}}strong{{display:block;margin-top:8px;color:#ceefae;font-size:24px}}dl{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}dd{{margin:0;overflow-wrap:anywhere}}@media(max-width:540px){{dl{{grid-template-columns:1fr}}dd{{margin-bottom:8px}}}}</style>
+<main><h1>ATM10 server</h1><section>{metrics}</section><h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    ThreadingHTTPServer(('127.0.0.1', 8765), Handler).serve_forever()
+
+
+def launch():
+    if (LIVE / '.atm10-managed-release').is_file() and (LIVE / 'startserver.sh').is_file() and not (LIVE / 'run.sh').is_file():
+        os.execv('/bin/bash', ['bash', str(LIVE / 'startserver.sh'), 'nogui'])
+    os.execv('/bin/sh', ['sh', str(LIVE / 'run.sh'), 'nogui'])
+
+
+if __name__ == '__main__':
+    action = sys.argv[1]
+    if action == 'launch':
+        launch()
+    elif action == 'tick':
+        tick(read(CONFIG))
+    elif action == 'dashboard':
+        dashboard(read(CONFIG))

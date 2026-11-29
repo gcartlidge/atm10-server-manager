@@ -1,0 +1,100 @@
+ATM10_MANAGER_PYTHON
+python3 -m py_compile "$base/manager.py.new"
+mv "$base/manager.py.new" "$base/manager.py"
+
+python3 - "$base" "$live" "${1-}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+base, live = map(Path, sys.argv[1:3])
+sys.path.insert(0, str(base))
+from manager import properties
+
+config_file = base / 'settings.json'
+state_file = base / 'state.json'
+props = properties(live / 'server.properties')
+if not config_file.exists():
+    config = dict(world=props.get('level-name', 'world'), port=int(props.get('server-port', 25565)),
+                  status_host=props.get('server-ip') or '127.0.0.1', timezone='Europe/London',
+                  maintenance_start=3, maintenance_end=6, hang_restart=True, preserve=[])
+    config_file.write_text(json.dumps(config, indent=2) + '\n')
+if not state_file.exists():
+    state_file.write_text(json.dumps({'version': sys.argv[3] or None}) + '\n')
+elif sys.argv[3]:
+    state = json.loads(state_file.read_text())
+    if not state.get('version') and not state.get('pending'):
+        from manager import save
+        save(state, version=sys.argv[3], last_check=0)
+PY
+
+if [[ ! -f "$base/curseforge.key" && -t 0 ]]; then
+    read -r -s -p 'CurseForge API key (Enter to skip automatic updates for now): ' api_key
+    printf '\n'
+    if [[ -n $api_key ]]; then
+        printf '%s\n' "$api_key" > "$base/curseforge.key"
+    fi
+    unset api_key
+fi
+
+cat > "$units/atm10.service" <<'UNIT'
+[Unit]
+Description=All the Mods 10 Minecraft server
+StartLimitIntervalSec=15min
+StartLimitBurst=3
+
+[Service]
+WorkingDirectory=%h/serverfiles
+ExecStart=/usr/bin/python3 %h/.local/share/atm10-manager/manager.py launch
+Restart=on-failure
+RestartSec=30s
+KillMode=control-group
+KillSignal=SIGINT
+TimeoutStopSec=5min
+SendSIGKILL=no
+
+[Install]
+WantedBy=default.target
+UNIT
+
+cat > "$units/atm10-manager.service" <<'UNIT'
+[Unit]
+Description=ATM10 update and health checks
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/atm10-manager/manager.py tick
+TimeoutStartSec=45min
+UNIT
+
+cat > "$units/atm10-manager.timer" <<'UNIT'
+[Unit]
+Description=Run ATM10 health and update checks
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+cat > "$units/atm10-dashboard.service" <<'UNIT'
+[Unit]
+Description=ATM10 read-only status dashboard
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/atm10-manager/manager.py dashboard
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
+UNIT
+
+systemctl --user daemon-reload
+systemctl --user enable --now atm10.service atm10-manager.timer atm10-dashboard.service
+systemctl --user restart atm10-dashboard.service
+systemctl --user --no-pager list-units atm10.service atm10-manager.timer atm10-dashboard.service
+printf '\n%s\n' 'Follow startup with: journalctl --user -u atm10.service -f' \
+    'Dashboard: forward local port 8765 to 127.0.0.1:8765 in PuTTY, then visit http://127.0.0.1:8765/'
