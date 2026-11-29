@@ -184,6 +184,8 @@ def public_release(installed):
 
 
 def stage_pack(server, directory):
+    if local := server.get('local_archive'):
+        return extract_pack(Path(local), directory)
     url = server.get('downloadUrl') or ''
     parsed = urlparse(url)
     if parsed.scheme != 'https' or parsed.hostname not in {'edge.forgecdn.net', 'mediafilez.forgecdn.net', 'media.forgecdn.net'}:
@@ -194,7 +196,10 @@ def stage_pack(server, directory):
     archive = directory / 'pack.zip'
     digest = hashlib.sha1()
     count = 0
-    with urlopen(url, timeout=60) as response, archive.open('wb') as file:
+    request = Request(url)
+    if key := server.get('api_key'):
+        request.add_unredirected_header('x-api-key', key)
+    with urlopen(request, timeout=60) as response, archive.open('wb') as file:
         while chunk := response.read(1024 * 1024):
             count += len(chunk)
             if count > server['fileLength']:
@@ -203,6 +208,12 @@ def stage_pack(server, directory):
             digest.update(chunk)
     if count != server['fileLength'] or digest.hexdigest().lower() != expected.lower():
         raise RuntimeError('Server archive failed size or checksum verification')
+    stage = extract_pack(archive, directory)
+    archive.unlink()
+    return stage
+
+
+def extract_pack(archive, directory):
     stage = directory / 'server'
     stage.mkdir()
     with zipfile.ZipFile(archive) as pack:
@@ -213,7 +224,6 @@ def stage_pack(server, directory):
             if path.is_absolute() or '..' in path.parts or '\\' in item.filename:
                 raise RuntimeError('Unsafe path in server archive')
         pack.extractall(stage)
-    archive.unlink()
     if not (stage / 'startserver.sh').is_file() and not (stage / 'run.sh').is_file():
         raise RuntimeError('Cannot find a supported server launcher in the archive')
     if not (stage / 'mods').is_dir():
@@ -359,26 +369,42 @@ def tick(config):
         keyfile = BASE / 'curseforge.key'
         manual = state.get('upgrade_requested', False)
         automatic = config.get('auto_update', False)
+        boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        first_check = state.get('checked_boot') != boot_id or not state.get('checked')
         if manual:
             save(state, upgrade_requested=False)
         if not manual and not automatic:
-            if time.time() - state.get('last_check', 0) < 21600:
+            interval = 900 if state.get('public_error') else 21600
+            if not first_check and time.time() - state.get('last_check', 0) < interval:
                 return
-            save(state, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
+            save(state, checked_boot=boot_id, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
             try:
                 target, link = public_release(state.get('version'))
                 save(state, latest=target, public_pack=link, public_checked=True, public_error=None)
             except (OSError, RuntimeError) as error:
                 save(state, public_error=f'Public update check unavailable: {error}'[:250])
             return
-        if not keyfile.exists() or not state.get('version'):
+        if (not manual and not keyfile.exists()) or not state.get('version'):
             return
         interval = 3600 if in_window(config) else 21600
-        if not manual and time.time() - state.get('last_check', 0) < interval:
+        if not manual and not first_check and time.time() - state.get('last_check', 0) < interval:
             return
-        save(state, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
+        save(state, checked_boot=boot_id, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
         try:
-            target, server = release(keyfile.read_text().strip())
+            if keyfile.is_file():
+                key = keyfile.read_text().strip()
+                target, server = release(key)
+                server['api_key'] = key
+            else:
+                target, link = public_release(state['version'])
+                if version(target) <= version(state['version']):
+                    save(state, message='No newer ATM10 release found.')
+                    return
+                archive = BASE / 'incoming' / f'ServerFiles-{target}.zip'
+                if not link or archive.is_symlink() or not archive.is_file():
+                    save(state, message=f'No confirmed newer server ZIP ready. Download the official pack and copy it to {archive}.')
+                    return
+                server = {'local_archive': str(archive), 'fileLength': archive.stat().st_size}
             save(state, latest=target)
             if version(target) <= version(state['version']) or (not manual and target == state.get('blocked')):
                 if manual:
@@ -422,8 +448,8 @@ def control(action, command):
             start()
             return 'Start requested. Watch the status above.'
         if action == 'upgrade':
-            if not state.get('version') or not (BASE / 'curseforge.key').is_file():
-                raise ValueError('A confirmed installed version and a CurseForge API key are required to verify the download.')
+            if not state.get('version'):
+                raise ValueError('Confirm the installed ATM10 version first.')
             save(state, upgrade_requested=True, message='Manual upgrade requested. Waiting for the manager timer.')
             return 'Upgrade queued. It will run if Minecraft is healthy and empty.'
         if action == 'stop' or (action == 'command' and command.strip().removeprefix('/').lower() in {'stop', 'minecraft:stop'}):
@@ -524,8 +550,8 @@ def dashboard(config, admin=False):
                      'Service restarts': restarts or '0', 'Disk free': f'{disk.free / GIB:.1f} GiB'}
             metrics = ''.join(f'<article><small>{html.escape(label)}</small><strong>{html.escape(str(value))}</strong></article>'
                               for label, value in cards.items())
-            details = {'Update activity': state.get('message') or 'Waiting for first check',
-                       'Last CurseForge check': state.get('checked') or 'Pending',
+            details = {'Update activity': state.get('message') or ('Public update check completed' if state.get('public_checked') else 'Waiting for first check'),
+                       'Last update check': state.get('checked') or 'Pending',
                        'Automatic updates': 'Enabled' if config.get('auto_update', False) else 'Off',
                        'Maintenance': f"{config['maintenance_start']:02}:00–{config['maintenance_end']:02}:00 {config['timezone']}",
                        'Rollback snapshot': state.get('backup') or 'Created on first successful update',
@@ -543,10 +569,12 @@ def dashboard(config, admin=False):
             nonce = secrets.token_urlsafe(24)
             if self.can_control():
                 refresh = ''
-                if state.get('version') and (BASE / 'curseforge.key').is_file():
+                if state.get('version'):
                     notice += f'<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="upgrade">Try upgrade</button></form>'
+                    if not (BASE / 'curseforge.key').is_file():
+                        notice += '<p><small>Without an API key, download the official server ZIP and copy it to <code>~/.local/share/atm10-manager/incoming/</code> first.</small></p>'
                 else:
-                    notice += '<p><button disabled>Try upgrade</button> <small>Requires a CurseForge API key and a confirmed installed version.</small></p>'
+                    notice += '<p><button disabled>Try upgrade</button> <small>Requires a confirmed installed version.</small></p>'
                 controls = f'''<h2>Server controls</h2><article><p id="command-status" role="status">{html.escape(message)}</p>
 <form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="start">Start</button> <button name="action" value="stop">Stop</button> <a href="/">Refresh status</a></form>
 <form id="command-form" method="post" action="/control"><input type="hidden" name="token" value="{token}"><label for="command">Minecraft command</label><input id="command" name="command" placeholder="list" aria-describedby="command-help" maxlength="1024" required autocomplete="off"><button name="action" value="command">Run command</button></form>

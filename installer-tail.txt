@@ -40,6 +40,7 @@ elif sys.argv[3]:
 PY
 
 mv "$base/manager.py.new" "$base/manager.py"
+mkdir -p "$base/incoming"
 
 if [[ ! -f "$base/curseforge.key" && -t 0 ]]; then
     read -r -s -p 'CurseForge API key (Enter to skip automatic updates for now): ' api_key
@@ -85,7 +86,8 @@ cat > "$units/atm10-manager.timer" <<'UNIT'
 Description=Run ATM10 health and update checks
 
 [Timer]
-OnBootSec=2min
+OnStartupSec=30s
+OnActiveSec=15s
 OnUnitInactiveSec=1min
 
 [Install]
@@ -121,6 +123,8 @@ UNIT
 systemctl --user daemon-reload
 systemctl --user enable --now atm10.service atm10-manager.timer atm10-dashboard.service atm10-admin.service
 systemctl --user restart atm10-dashboard.service atm10-admin.service
+systemctl --user restart atm10-manager.timer
+systemctl --user start --no-block atm10-manager.service
 systemctl --user --no-pager list-units atm10.service atm10-manager.timer atm10-dashboard.service atm10-admin.service
 printf '\n%s\n' 'Follow startup with: journalctl --user -u atm10.service -f' \
     'Admin dashboard: forward local port 8766 to 127.0.0.1:8766 over SSH, then visit http://127.0.0.1:8766/' \

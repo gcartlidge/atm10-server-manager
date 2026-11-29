@@ -18,7 +18,7 @@ bash install-atm10-manager.sh <installed-ATM10-version>
 
 Supply the confirmed installed version so the dashboard can compare it with new releases. The default mode checks the official GitHub changelog and public CurseForge listing every six hours and shows a notice when it finds the matching server ZIP. This mode needs no API key and never installs an update by itself.
 
-The **Try upgrade** button requires a confirmed installed version and a CurseForge API key for archive verification. Enter the key at the installer’s hidden prompt and keep the resulting server-side key file out of Git. A manual request runs on the next manager tick, outside the maintenance window if needed, and checks that Minecraft is healthy and empty before proceeding. Set `auto_update` to `true` in settings only if you want scheduled installation.
+**Try upgrade** requires a confirmed installed version. For keyless use, download the official server ZIP from the linked CurseForge page and copy it, with its original filename, into `~/.local/share/atm10-manager/incoming/`. The manager checks the release listing and archive contents before stopping Minecraft. With a CurseForge API key it can download the ZIP directly and verify the published checksum. A manual request runs on the next manager tick and checks that Minecraft is healthy and empty before proceeding. Set `auto_update` to `true` in settings only if you want scheduled installation with an API key.
 
 The default update window is 03:00–06:00 Europe/London. You can edit the window, watchdog setting, and custom paths to preserve in `~/.local/share/atm10-manager/settings.json`. The updater checks the 1.21.1 release line. Pack-managed configuration comes from the new archive unless configured for preservation.
 
