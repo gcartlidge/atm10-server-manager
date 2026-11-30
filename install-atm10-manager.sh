@@ -45,8 +45,6 @@ if [[ $(loginctl show-user "$(id -un)" -p Linger --value) != yes ]]; then
 fi
 
 cat > "$base/manager.py.new" <<'ATM10_MANAGER_PYTHON'
-import base64
-import binascii
 import ctypes
 import datetime as dt
 import fcntl
@@ -67,6 +65,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import CookieError, SimpleCookie
 from html.parser import HTMLParser
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -567,32 +566,69 @@ def dashboard(config, admin=False):
     expected = bytes.fromhex(credentials['hash'])
     username = credentials['username'].encode()
     auth_slots = threading.BoundedSemaphore(2)
+    session_lock = threading.Lock()
+    sessions = {}
+    session_lifetime = 8 * 60 * 60
+    cookie_name = 'atm10_admin_session' if admin else 'atm10_session'
 
     class Handler(BaseHTTPRequestHandler):
-        def authenticate(self):
-            authorization = self.headers.get('Authorization', '')
-            scheme, _, encoded = authorization.partition(' ')
-            if scheme.lower() == 'basic' and 0 < len(encoded) <= 2048:
-                try:
-                    user, separator, password = base64.b64decode(encoded, validate=True).partition(b':')
-                except binascii.Error:
-                    separator = b''
-                if separator and secrets.compare_digest(user, username):
-                    if not auth_slots.acquire(blocking=False):
-                        self.send_error(503, 'Try again shortly')
-                        return False
-                    try:
-                        digest = hashlib.pbkdf2_hmac('sha256', password, salt, 600_000)
-                    finally:
-                        auth_slots.release()
-                    if secrets.compare_digest(digest, expected):
-                        return True
-            self.send_response(401)
-            self.send_header('WWW-Authenticate', 'Basic realm="ATM10 Dashboard", charset="UTF-8"')
+        def session_id(self):
+            try:
+                cookie = SimpleCookie(self.headers.get('Cookie', '')).get(cookie_name)
+            except CookieError:
+                return ''
+            return cookie.value if cookie else ''
+
+        def authenticated(self):
+            with session_lock:
+                return sessions.get((self.headers.get('Host'), self.session_id()), 0) > time.monotonic()
+
+        def login_page(self, message='', code=200):
+            body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · ATM10 server</title>
+<style>*{{box-sizing:border-box}}body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui;min-height:100vh;display:grid;place-items:center;padding:20px}}main{{background:#1a261e;border:1px solid #314638;border-radius:14px;padding:28px;width:min(100%,390px)}}h1{{margin:0 0 22px}}label,input,button{{display:block;width:100%}}label{{margin:14px 0 6px}}input,button{{font:inherit;border-radius:6px;border:1px solid #64836b;padding:10px}}input{{background:#101813;color:#e8f2e9}}button{{background:#ceefae;color:#101813;margin-top:20px;cursor:pointer}}p{{color:#ffc9b9}}</style>
+<main><h1>ATM10 sign in</h1><form method="post" action="/login"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required><button>Sign in</button></form>{f'<p role="alert">{html.escape(message)}</p>' if message else ''}</main></html>'''.encode()
+            self.send_response(code)
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def session_redirect(self, value='', max_age=0):
+            secure = '; Secure' if self.tunnel_host() else ''
+            self.send_response(303)
+            self.send_header('Location', '/')
+            self.send_header('Set-Cookie', f'{cookie_name}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Strict{secure}')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', '0')
             self.end_headers()
-            return False
+
+        def sign_in(self, form):
+            if not auth_slots.acquire(blocking=False):
+                self.login_page('Try again shortly.', 503)
+                return
+            try:
+                user = form.get('username', [''])[0].encode()
+                password = form.get('password', [''])[0].encode()
+                digest = hashlib.pbkdf2_hmac('sha256', password, salt, 600_000)
+            finally:
+                auth_slots.release()
+            if not (secrets.compare_digest(user, username) and secrets.compare_digest(digest, expected)):
+                self.login_page('Username or password is incorrect.', 401)
+                return
+            host = self.headers.get('Host')
+            value = secrets.token_urlsafe(32)
+            now = time.monotonic()
+            with session_lock:
+                sessions.pop((host, self.session_id()), None)
+                for key, expires in list(sessions.items()):
+                    if expires <= now:
+                        del sessions[key]
+                if len(sessions) >= 128:
+                    del sessions[next(iter(sessions))]
+                sessions[host, value] = now + session_lifetime
+            self.session_redirect(value, session_lifetime)
 
         def tunnel_host(self):
             return public_host and self.headers.get('Host') == public_host
@@ -603,9 +639,7 @@ def dashboard(config, admin=False):
             return self.headers.get('Host') == admin_host
 
         def do_POST(self):
-            if not self.authenticate():
-                return
-            if not self.can_control() or self.path != '/control':
+            if not self.can_control() or self.path not in {'/login', '/logout', '/control'}:
                 self.send_error(404)
                 return
             origin = 'https://' + public_host if self.tunnel_host() else 'http://' + admin_host
@@ -618,8 +652,23 @@ def dashboard(config, admin=False):
                 return
             try:
                 form = parse_qs(self.rfile.read(int(length)).decode(), max_num_fields=4)
+            except ValueError:
+                self.send_error(400)
+                return
+            if self.path == '/login':
+                self.sign_in(form)
+                return
+            if not self.authenticated():
+                self.send_error(401)
+                return
+            try:
                 if not secrets.compare_digest(form.get('token', [''])[0].encode(), token.encode()):
                     self.send_error(403)
+                    return
+                if self.path == '/logout':
+                    with session_lock:
+                        sessions.pop((self.headers.get('Host'), self.session_id()), None)
+                    self.session_redirect()
                     return
                 message = control(form.get('action', [''])[0], form.get('command', [''])[0])
             except ValueError as error:
@@ -638,7 +687,14 @@ def dashboard(config, admin=False):
                 self.render(message)
 
         def do_GET(self):
-            if not self.authenticate():
+            if not self.can_control():
+                self.send_error(403)
+                return
+            if not self.authenticated():
+                if self.path == '/':
+                    self.login_page()
+                else:
+                    self.send_error(401)
                 return
             if self.path == '/console':
                 if not self.can_control():
@@ -763,7 +819,7 @@ refreshConsole();
             body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{refresh}<title>ATM10 server</title>
 <style>body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui}}main{{max-width:900px;margin:8vh auto;padding:0 20px}}h1{{font-size:clamp(36px,8vw,64px);margin:0 0 25px;letter-spacing:-.06em}}h2{{margin-top:32px}}section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}article,dl{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:18px}}small,dt{{color:#a2b9a7}}strong{{display:block;margin-top:8px;color:#ceefae;font-size:24px}}dl{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}dd{{margin:0;overflow-wrap:anywhere}}@media(max-width:540px){{dl{{grid-template-columns:1fr}}dd{{margin-bottom:8px}}}}</style>
 <style>form{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}}button,input:not([type=hidden]){{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #64836b}}button{{color:#101813;background:#ceefae;cursor:pointer}}input:not([type=hidden]){{background:#101813;color:#e8f2e9;flex:1;min-width:140px}}a{{color:#ceefae}}pre{{height:19rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#101813;padding:12px;border-radius:6px;margin-bottom:0}}</style>
-<main><h1>ATM10 server</h1><section>{metrics}</section>{notice}{controls}<h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
+<main><form method="post" action="/logout"><input type="hidden" name="token" value="{token}"><button>Sign out</button></form><h1>ATM10 server</h1><section>{metrics}</section>{notice}{controls}<h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')

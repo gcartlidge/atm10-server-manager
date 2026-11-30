@@ -1,4 +1,3 @@
-import base64
 import contextlib
 import http.client
 import importlib.util
@@ -147,17 +146,24 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 headers = {'Host': '127.0.0.1:8766' if admin else '127.0.0.1:8765'}
                 if tunnel:
                     headers['Host'] = settings['dashboard_public_host']
-                for method, path in [('GET', '/'), ('GET', '/console'), ('POST', '/control')]:
-                    conn.request(method, path, headers=headers)
-                    response = conn.getresponse()
-                    assert response.status == 401 and response.getheader('WWW-Authenticate')
-                    response.read()
-                headers['Authorization'] = 'Basic ' + base64.b64encode(b'george:wrong').decode()
                 conn.request('GET', '/', headers=headers)
+                response = conn.getresponse()
+                assert response.status == 200 and not response.getheader('WWW-Authenticate')
+                assert b'ATM10 sign in' in response.read()
+                conn.request('GET', '/console', headers=headers)
                 response = conn.getresponse()
                 assert response.status == 401
                 response.read()
-                headers['Authorization'] = 'Basic ' + base64.b64encode(b'george:' + password).decode()
+                login_headers = dict(headers, Origin=('https://' if tunnel else 'http://') + headers['Host'])
+                conn.request('POST', '/login', urlencode({'username': 'george', 'password': 'wrong'}), headers=login_headers)
+                response = conn.getresponse()
+                assert response.status == 401 and b'Username or password is incorrect' in response.read()
+                conn.request('POST', '/login', urlencode({'username': 'george', 'password': password.decode()}), headers=login_headers)
+                response = conn.getresponse()
+                cookie = response.getheader('Set-Cookie')
+                assert response.status == 303 and 'HttpOnly' in cookie and ('Secure' in cookie) == tunnel
+                response.read()
+                headers['Cookie'] = cookie.split(';', 1)[0]
                 conn.request('GET', '/', headers=headers)
                 response = conn.getresponse()
                 body = response.read().decode()
@@ -187,6 +193,14 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                     response = conn.getresponse()
                     assert response.status == 200 and json.loads(response.read()) == {'message': 'Command sent'}
                     handler.assert_called_once_with('command', 'list')
+                conn.request('POST', '/logout', urlencode({'token': token[1]}), headers=headers)
+                response = conn.getresponse()
+                assert response.status == 303 and 'Max-Age=0' in response.getheader('Set-Cookie')
+                response.read()
+                conn.request('GET', '/console', headers=headers)
+                response = conn.getresponse()
+                assert response.status == 401
+                response.read()
                 conn.close()
             finally:
                 server.shutdown()

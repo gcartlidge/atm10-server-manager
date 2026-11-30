@@ -24,7 +24,7 @@ The default update window is 03:00–06:00 Europe/London. You can edit the windo
 
 ## Dashboard and logs
 
-The installer prompts for a dashboard username and password on the first install or upgrade with authentication. Both dashboards, the live console, and control requests require HTTP Basic authentication. Use a unique password. The server stores only its salted password hash in `~/.local/share/atm10-manager/dashboard-auth.json`.
+The installer prompts for a dashboard username and password on the first install or upgrade with authentication. Sign in on the dashboard page to access the controls and live console. Existing credentials continue to work. Sessions expire after eight hours or when the dashboard service restarts. The server stores only its salted password hash in `~/.local/share/atm10-manager/dashboard-auth.json`.
 
 For Cloudflare Tunnel, set the dashboard's public hostname at the installer prompt or set `dashboard_public_host` in `~/.local/share/atm10-manager/settings.json` and restart `atm10-admin.service`. If `cloudflared` runs on the Minecraft host, route that hostname to `http://127.0.0.1:8766` and leave the HTTP Host Header override blank so the dashboard can verify the public hostname. Use HTTPS in your browser. The admin listener stays on loopback. The LAN dashboard uses plain HTTP, so use the HTTPS or SSH-tunnel URL when entering credentials.
 
