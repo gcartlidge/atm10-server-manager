@@ -1,3 +1,4 @@
+import base64
 import ctypes
 import datetime as dt
 import fcntl
@@ -24,6 +25,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 import zipfile
+import zlib
 from zoneinfo import ZoneInfo
 
 
@@ -35,7 +37,7 @@ STATE = BASE / 'state.json'
 UNIT = 'atm10.service'
 CONSOLE = BASE / 'minecraft.stdin'
 KEEP = {'world', 'server.properties', 'eula.txt', 'whitelist.json', 'ops.json',
-        'banned-ips.json', 'banned-players.json', 'usercache.json', 'user_jvm_args.txt'}
+        'banned-ips.json', 'banned-players.json', 'usercache.json', 'user_jvm_args.txt', 'server-icon.png'}
 GIB = 1024 ** 3
 PROJECT = 'https://www.curseforge.com/minecraft/modpacks/all-the-mods-10'
 CHANGELOG = 'https://raw.githubusercontent.com/AllTheMods/ATM-10/main/CHANGELOG.md'
@@ -483,6 +485,72 @@ def console(command):
         os.close(fd)
 
 
+MOTD_LINE = re.compile(r'^[ \t]*motd[ \t]*[=:][^\r\n]*', re.M)
+
+
+def listing_motd():
+    match = MOTD_LINE.search((LIVE / 'server.properties').read_bytes().decode('latin-1'))
+    if not match:
+        return ''
+    raw = re.split('[=:]', match[0], maxsplit=1)[1].lstrip(' \t')
+    escapes = {'n': '\n', 'r': '\r', 't': '\t', 'f': '\f'}
+    value = re.sub(r'\\(?:u([0-9a-fA-F]{4})|(.))',
+                   lambda m: chr(int(m[1], 16)) if m[1] else escapes.get(m[2], m[2]), raw)
+    return value.encode('utf-16-le', errors='surrogatepass').decode('utf-16-le', errors='replace')
+
+
+def write_listing_file(path, data):
+    output = tempfile.NamedTemporaryFile(dir=LIVE, delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def save_motd(value):
+    value = value.replace('\r\n', '\n').replace('\r', '\n')
+    if len(value) > 256 or any(ord(char) < 32 and char != '\n' for char in value):
+        raise ValueError('Enter up to 256 characters using text and line breaks.')
+    encoded = value.encode('utf-16-be')
+    escaped = ''.join(chr(unit) if 33 <= unit <= 126 and unit != 92 else f'\\u{unit:04x}'
+                      for (unit,) in struct.iter_unpack('>H', encoded))
+    path = LIVE / 'server.properties'
+    source = path.read_bytes().decode('latin-1')
+    matches = list(MOTD_LINE.finditer(source))
+    if any(len(match[0]) - len(match[0].rstrip('\\')) & 1 for match in matches):
+        raise ValueError('The MOTD uses a continued property line. Convert it to one property line before editing here.')
+    if matches:
+        updated = MOTD_LINE.sub(lambda _: 'motd=' + escaped, source)
+    else:
+        updated = source + ('' if not source or source.endswith('\n') else '\n') + 'motd=' + escaped + '\n'
+    write_listing_file(path, updated.encode('latin-1'))
+
+
+def save_icon(value):
+    png = base64.b64decode(value, validate=True)
+    if (not png.startswith(b'\x89PNG\r\n\x1a\n') or not 45 <= len(png) <= 131072
+            or png[8:24] != struct.pack('>I4sII', 13, b'IHDR', 64, 64)):
+        raise ValueError('Choose a 64 × 64 PNG no larger than 128 KiB.')
+    offset = 8
+    has_data = False
+    while offset + 12 <= len(png):
+        size, kind = struct.unpack_from('>I4s', png, offset)
+        end = offset + size + 12
+        if end > len(png) or zlib.crc32(png[offset + 4:end - 4]) != int.from_bytes(png[end - 4:end], 'big'):
+            break
+        has_data |= kind == b'IDAT' and size > 0
+        if kind == b'IEND' and size == 0 and end == len(png) and has_data:
+            write_listing_file(LIVE / 'server-icon.png', png)
+            return
+        offset = end
+    raise ValueError('The PNG is incomplete or corrupt.')
+
+
 def control(action, command):
     with (BASE / 'manager.lock').open('a') as lock:
         try:
@@ -492,6 +560,12 @@ def control(action, command):
         state = read(STATE)
         if state.get('pending'):
             raise ValueError('An update is awaiting rollback. Try again after recovery.')
+        if action == 'motd':
+            save_motd(command)
+            return 'MOTD saved. Restart Minecraft to apply it.'
+        if action == 'icon':
+            save_icon(command)
+            return 'Server icon saved. Restart Minecraft to apply it.'
         if action == 'start':
             start()
             return 'Start requested. Watch the status above.'
@@ -592,7 +666,7 @@ def dashboard(config, admin=False):
             return self.headers.get('Host') == admin_host
 
         def do_POST(self):
-            if not self.can_control() or self.path not in {'/login', '/logout', '/control'}:
+            if not self.can_control() or self.path not in {'/login', '/logout', '/control', '/listing'}:
                 self.send_error(404)
                 return
             origin = 'https://' + public_host if self.tunnel_host() else 'http://' + admin_host
@@ -600,7 +674,8 @@ def dashboard(config, admin=False):
                 self.send_error(403)
                 return
             length = self.headers.get('Content-Length', '')
-            if not length.isascii() or not length.isdecimal() or len(length) > 4 or int(length) > 4096:
+            max_length = 524288 if self.path == '/listing' else 4096
+            if not length.isascii() or not length.isdecimal() or len(length) > 6 or int(length) > max_length:
                 self.send_error(400)
                 return
             try:
@@ -623,7 +698,11 @@ def dashboard(config, admin=False):
                         sessions.pop((self.headers.get('Host'), self.session_id()), None)
                     self.session_redirect()
                     return
-                message = control(form.get('action', [''])[0], form.get('command', [''])[0])
+                action = form.get('action', [''])[0]
+                if (action in {'motd', 'icon'}) != (self.path == '/listing'):
+                    self.send_error(400)
+                    return
+                message = control(action, form.get('command', [''])[0])
             except ValueError as error:
                 message = str(error)
             except (OSError, subprocess.SubprocessError):
@@ -705,6 +784,7 @@ def dashboard(config, admin=False):
                 details['Upgrade activity'] = upgrade_message
             rows = ''.join(f'<dt>{html.escape(label)}</dt><dd>{html.escape(str(value))}</dd>' for label, value in details.items())
             controls = ''
+            listing = ''
             notice = ''
             if state.get('public_error'):
                 notice = f"<p role='status'>{html.escape(state['public_error'])}</p>"
@@ -716,6 +796,13 @@ def dashboard(config, admin=False):
             nonce = secrets.token_urlsafe(24)
             if self.can_control():
                 refresh = ''
+                try:
+                    motd = listing_motd()
+                except OSError:
+                    motd = ''
+                listing = f'''<h2>Server listing</h2><article><small>Changes apply after restarting Minecraft.</small>
+<form class="listing-form" data-action="motd" method="post" action="/listing"><input type="hidden" name="token" value="{token}"><input type="hidden" name="action" value="motd"><label for="motd">Message of the day</label><textarea id="motd" name="command" maxlength="256" rows="2">{html.escape(motd)}</textarea><button>Save MOTD</button></form>
+<form class="listing-form" data-action="icon" method="post" action="/listing"><input type="hidden" name="token" value="{token}"><input type="hidden" name="action" value="icon"><label for="server-icon">Server icon (64 × 64 PNG)</label><input id="server-icon" type="file" accept="image/png,.png" required><button>Save icon</button></form><p id="listing-status" role="status"></p></article>'''
                 if state.get('version'):
                     notice += f'<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="upgrade">Try upgrade</button></form>'
                     if not (BASE / 'curseforge.key').is_file():
@@ -733,6 +820,33 @@ const status = document.getElementById('console-status');
 const commandForm = document.getElementById('command-form');
 const commandStatus = document.getElementById('command-status');
 const commandButton = commandForm.querySelector('button');
+for (const form of document.querySelectorAll('.listing-form')) {{
+    form.addEventListener('submit', async (event) => {{
+        event.preventDefault();
+        const feedback = document.getElementById('listing-status');
+        const button = form.querySelector('button');
+        const data = new URLSearchParams(new FormData(form));
+        button.disabled = true;
+        try {{
+            if (form.dataset.action === 'icon') {{
+                const file = form.querySelector('input[type=file]').files[0];
+                if (!file || file.size > 131072) {{
+                    feedback.textContent = 'Choose a 64 × 64 PNG no larger than 128 KiB.';
+                    return;
+                }}
+                const bytes = new Uint8Array(await file.arrayBuffer());
+                data.set('command', btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join('')));
+            }}
+            const response = await fetch('/listing', {{method: 'POST', headers: {{Accept: 'application/json'}}, body: data}});
+            if (!response.ok) throw new Error('Save failed');
+            feedback.textContent = (await response.json()).message;
+        }} catch {{
+            feedback.textContent = 'Could not save the server listing. Refresh the page and try again.';
+        }} finally {{
+            button.disabled = false;
+        }}
+    }});
+}}
 commandForm.addEventListener('submit', async (event) => {{
     event.preventDefault();
     if (commandButton.disabled) return;
@@ -772,7 +886,8 @@ refreshConsole();
             body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{refresh}<title>ATM10 server</title>
 <style>body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui}}main{{max-width:900px;margin:8vh auto;padding:0 20px}}h1{{font-size:clamp(36px,8vw,64px);margin:0 0 25px;letter-spacing:-.06em}}h2{{margin-top:32px}}section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}article,dl{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:18px}}small,dt{{color:#a2b9a7}}strong{{display:block;margin-top:8px;color:#ceefae;font-size:24px}}dl{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}dd{{margin:0;overflow-wrap:anywhere}}@media(max-width:540px){{dl{{grid-template-columns:1fr}}dd{{margin-bottom:8px}}}}</style>
 <style>form{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}}button,input:not([type=hidden]){{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #64836b}}button{{color:#101813;background:#ceefae;cursor:pointer}}input:not([type=hidden]){{background:#101813;color:#e8f2e9;flex:1;min-width:140px}}a{{color:#ceefae}}pre{{height:19rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#101813;padding:12px;border-radius:6px;margin-bottom:0}}</style>
-<main><form method="post" action="/logout"><input type="hidden" name="token" value="{token}"><button>Sign out</button></form><h1>ATM10 server</h1><section>{metrics}</section>{notice}{controls}<h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
+<style>textarea{{background:#101813;color:#e8f2e9;border:1px solid #64836b;border-radius:6px;font:inherit;padding:8px;flex:1;min-width:min(180px,100%)}}</style>
+<main><form method="post" action="/logout"><input type="hidden" name="token" value="{token}"><button>Sign out</button></form><h1>ATM10 server</h1><section>{metrics}</section>{notice}{listing}{controls}<h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')

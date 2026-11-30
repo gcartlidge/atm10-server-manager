@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import http.client
 import importlib.util
@@ -92,6 +93,27 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     assert state['version'] == '8.7' and state['blocked'] == '8.8' and not state['pending']
     assert (live / 'world/level.dat').read_text() == 'original'
     assert json.loads((base / 'state.json').read_text()) == state
+    props = live / 'server.properties'
+    props.write_bytes(b'level-name=world\r\nmotd=Old\r\nserver-port=25565\r\n')
+    manager.save_motd(' §aHello 🙂\nworld\\')
+    assert manager.listing_motd() == ' §aHello 🙂\nworld\\'
+    assert props.read_bytes().endswith(b'\r\nserver-port=25565\r\n')
+
+    def png_chunk(kind, data):
+        chunk = kind + data
+        return manager.struct.pack('>I', len(data)) + chunk + manager.struct.pack('>I', manager.zlib.crc32(chunk))
+
+    png = (b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', manager.struct.pack('>IIBBBBB', 64, 64, 8, 2, 0, 0, 0))
+           + png_chunk(b'IDAT', manager.zlib.compress(bytes(64 * (1 + 64 * 3)))) + png_chunk(b'IEND', b''))
+    manager.save_icon(base64.b64encode(png))
+    assert (live / 'server-icon.png').read_bytes() == png
+    try:
+        manager.save_icon(base64.b64encode(png[:-1]))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Truncated PNG was accepted')
+    assert (live / 'server-icon.png').read_bytes() == png
 
     check_state = {'version': '8.9', 'public_error': 'Old parser failure'}
     listing = page.replace(b'</span>', b'</span> Latest release R 1.21.1')
