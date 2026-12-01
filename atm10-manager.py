@@ -41,6 +41,8 @@ KEEP = {'world', 'server.properties', 'eula.txt', 'whitelist.json', 'ops.json',
 GIB = 1024 ** 3
 PROJECT = 'https://www.curseforge.com/minecraft/modpacks/all-the-mods-10'
 CHANGELOG = 'https://raw.githubusercontent.com/AllTheMods/ATM-10/main/CHANGELOG.md'
+MINIMOTD_DIR = Path('config/MiniMOTD')
+LISTING_ACTIONS = {'motd', 'icon', 'mini-config', 'mini-icon', 'mini-reload'}
 
 
 def read(path):
@@ -248,6 +250,12 @@ def extract_pack(archive, directory):
 
 def carry_over(stage, config):
     paths = (KEEP - {'world'}) | {config['world']} | set(config['preserve'])
+    if (LIVE / MINIMOTD_DIR / 'main.conf').is_file():
+        paths.add(MINIMOTD_DIR.as_posix())
+        jar_pattern = '[Mm]ini[Mm][Oo][Tt][Dd]*.jar'
+        if not any((stage / 'mods').glob(jar_pattern)):
+            paths.update(jar.relative_to(LIVE).as_posix()
+                         for jar in (LIVE / 'mods').glob(jar_pattern))
     for name in sorted(paths):
         if not name or Path(name).is_absolute() or '..' in Path(name).parts or name == '.':
             raise RuntimeError('Invalid preserve path')
@@ -500,7 +508,7 @@ def listing_motd():
 
 
 def write_listing_file(path, data):
-    output = tempfile.NamedTemporaryFile(dir=LIVE, delete=False)
+    output = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     temporary = Path(output.name)
     try:
         with output:
@@ -531,7 +539,7 @@ def save_motd(value):
     write_listing_file(path, updated.encode('latin-1'))
 
 
-def save_icon(value):
+def save_icon(value, path=None):
     png = base64.b64decode(value, validate=True)
     if (not png.startswith(b'\x89PNG\r\n\x1a\n') or not 45 <= len(png) <= 131072
             or png[8:24] != struct.pack('>I4sII', 13, b'IHDR', 64, 64)):
@@ -545,7 +553,7 @@ def save_icon(value):
             break
         has_data |= kind == b'IDAT' and size > 0
         if kind == b'IEND' and size == 0 and end == len(png) and has_data:
-            write_listing_file(LIVE / 'server-icon.png', png)
+            write_listing_file(path if path is not None else LIVE / 'server-icon.png', png)
             return
         offset = end
     raise ValueError('The PNG is incomplete or corrupt.')
@@ -560,6 +568,25 @@ def control(action, command):
         state = read(STATE)
         if state.get('pending'):
             raise ValueError('An update is awaiting rollback. Try again after recovery.')
+        mini_dir = LIVE / MINIMOTD_DIR
+        mini_config = mini_dir / 'main.conf'
+        if action.startswith('mini-') and not mini_config.is_file():
+            raise ValueError('MiniMOTD main.conf was not found.')
+        if action == 'mini-config':
+            data = command.replace('\r\n', '\n').encode()
+            if not data.strip() or len(data) > 65536 or b'\x00' in data:
+                raise ValueError('Enter a non-empty MiniMOTD configuration up to 64 KiB.')
+            write_listing_file(mini_dir / 'main.conf.bak', mini_config.read_bytes())
+            write_listing_file(mini_config, data)
+            return 'Configuration saved. Use Reload MiniMOTD to apply it.'
+        if action == 'mini-icon':
+            icons = mini_dir / 'icons'
+            icons.mkdir(exist_ok=True)
+            save_icon(command, icons / 'dashboard.png')
+            return 'Icon saved as dashboard.png. Set icon="dashboard" in your MOTD entry and reload.'
+        if action == 'mini-reload':
+            console('minimotd reload')
+            return 'Reload sent. Check Live console for the result.'
         if action == 'motd':
             save_motd(command)
             return 'MOTD saved. Restart Minecraft to apply it.'
@@ -699,7 +726,7 @@ def dashboard(config, admin=False):
                     self.session_redirect()
                     return
                 action = form.get('action', [''])[0]
-                if (action in {'motd', 'icon'}) != (self.path == '/listing'):
+                if (action in LISTING_ACTIONS) != (self.path == '/listing'):
                     self.send_error(400)
                     return
                 message = control(action, form.get('command', [''])[0])
@@ -803,6 +830,22 @@ def dashboard(config, admin=False):
                 listing = f'''<h2>Server listing</h2><article><small>Changes apply after restarting Minecraft.</small>
 <form class="listing-form" data-action="motd" method="post" action="/listing"><input type="hidden" name="token" value="{token}"><input type="hidden" name="action" value="motd"><label for="motd">Message of the day</label><textarea id="motd" name="command" maxlength="256" rows="2">{html.escape(motd)}</textarea><button>Save MOTD</button></form>
 <form class="listing-form" data-action="icon" method="post" action="/listing"><input type="hidden" name="token" value="{token}"><input type="hidden" name="action" value="icon"><label for="server-icon">Server icon (64 × 64 PNG)</label><input id="server-icon" type="file" accept="image/png,.png" required><button>Save icon</button></form><p id="listing-status" role="status"></p></article>'''
+                mini_path = LIVE / MINIMOTD_DIR / 'main.conf'
+                if mini_path.is_file():
+                    try:
+                        with mini_path.open('rb') as source:
+                            mini_text = source.read(65537)
+                        if len(mini_text) > 65536:
+                            raise ValueError('Configuration exceeds 64 KiB.')
+                        mini_text = mini_text.decode()
+                    except (OSError, ValueError) as error:
+                        listing = f'<h2>MiniMOTD</h2><article>{html.escape(str(error))}</article>'
+                    else:
+                        listing = f'''<h2>MiniMOTD</h2><article><small>Edit line1 and line2 using MiniMessage. Save, then reload to apply without restarting Minecraft.</small>
+<form class="listing-form" method="post" action="/listing"><input type="hidden" name="token" value="{token}"><input type="hidden" name="action" value="mini-config"><label for="mini-config">main.conf</label><textarea id="mini-config" name="command" rows="12" spellcheck="false" style="flex-basis:100%">{html.escape(mini_text)}</textarea><button>Save configuration</button></form>
+<form class="listing-form" data-action="icon" method="post" action="/listing"><input type="hidden" name="token" value="{token}"><input type="hidden" name="action" value="mini-icon"><label for="mini-icon">Server icon (64 × 64 PNG)</label><input id="mini-icon" type="file" accept="image/png,.png" required><button>Save icon</button></form>
+<small>Use icon="dashboard" in any entry that should use the uploaded icon.</small>
+<form class="listing-form" method="post" action="/listing"><input type="hidden" name="token" value="{token}"><input type="hidden" name="action" value="mini-reload"><button>Reload MiniMOTD</button></form><p id="listing-status" role="status"></p></article>'''
                 if state.get('version'):
                     notice += f'<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="upgrade">Try upgrade</button></form>'
                     if not (BASE / 'curseforge.key').is_file():
