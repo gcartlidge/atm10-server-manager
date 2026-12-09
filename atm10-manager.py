@@ -168,7 +168,7 @@ def public_release(installed):
         raise RuntimeError('Could not read a release version from the official changelog')
     target = max(versions, key=version)
     if installed and version(target) <= version(installed):
-        return target, None
+        return target, None, None
 
     class PackLinks(HTMLParser):
         def __init__(self):
@@ -196,8 +196,11 @@ def public_release(installed):
             self.href = ''
 
     parser = PackLinks()
-    parser.feed(fetch(PROJECT))
-    return target, parser.match
+    try:
+        parser.feed(fetch(PROJECT))
+    except (OSError, RuntimeError) as error:
+        return target, None, str(error)
+    return target, parser.match, None
 
 
 def stage_pack(server, directory):
@@ -368,8 +371,8 @@ def in_window(config):
 def check_public(state):
     save(state, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
     try:
-        target, link = public_release(state.get('version'))
-        save(state, latest=target, public_pack=link, public_checked=True, public_error=None)
+        target, link, listing_error = public_release(state.get('version'))
+        save(state, latest=target, public_pack=link, public_checked=True, public_error=None, listing_error=listing_error)
     except (OSError, RuntimeError) as error:
         save(state, public_error=f'Public update check unavailable: {error}'[:250])
 
@@ -389,6 +392,8 @@ def check_result(state):
         return f'Update check passed. Installed ATM10 {installed} is newer than listed release {latest}.'
     if state.get('public_pack'):
         return f'Update check passed. ATM10 {latest} server pack is available.'
+    if state.get('listing_error'):
+        return f'Update available: ATM10 {latest}. {state["listing_error"]}. Confirm the server ZIP on CurseForge.'
     return f'Update check passed. ATM10 {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
@@ -403,7 +408,7 @@ def tick(config, check_only=False):
         state = read(STATE)
         if check_only:
             check_public(state)
-            fields = ('version', 'latest', 'public_pack', 'checked', 'public_error')
+            fields = ('version', 'latest', 'public_pack', 'checked', 'public_error', 'listing_error')
             print(json.dumps({field: state.get(field) for field in fields}, indent=2))
             return
         if state.get('pending'):
@@ -431,7 +436,7 @@ def tick(config, check_only=False):
         if manual:
             save(state, upgrade_requested=False, message='Checking the requested upgrade.')
         if not manual and not automatic:
-            interval = 900 if state.get('public_error') else 21600
+            interval = 900 if state.get('public_error') or state.get('listing_error') else 21600
             if not first_check and time.time() - state.get('last_check', 0) < interval:
                 return
             save(state, checked_boot=boot_id)
@@ -450,7 +455,7 @@ def tick(config, check_only=False):
                 server['api_key'] = key
             else:
                 try:
-                    target, link = public_release(state['version'])
+                    target, link, listing_error = public_release(state['version'])
                 except (RuntimeError, OSError):
                     target, link = state.get('latest'), state.get('public_pack')
                     if not target or not link or not (BASE / 'incoming' / f'ServerFiles-{target}.zip').is_file():
@@ -459,8 +464,8 @@ def tick(config, check_only=False):
                     save(state, message='No newer ATM10 release found.')
                     return
                 archive = BASE / 'incoming' / f'ServerFiles-{target}.zip'
-                if not link or archive.is_symlink() or not archive.is_file():
-                    save(state, message=f'No confirmed newer server ZIP ready. Download the official pack and copy it to {archive}.')
+                if archive.is_symlink() or not archive.is_file():
+                    save(state, message=f'Download ServerFiles-{target}.zip from the official CurseForge Files page and copy it to {archive}.')
                     return
                 server = {'local_archive': str(archive), 'fileLength': archive.stat().st_size}
             save(state, latest=target)
@@ -818,7 +823,7 @@ def dashboard(config, admin=False):
             elif state.get('public_pack') and state.get('latest') and (not state.get('version') or version(state['latest']) > version(state['version'])):
                 notice = f"<p role='status'>ATM10 {html.escape(state['latest'])} server pack available. <a href='{html.escape(state['public_pack'], quote=True)}'>View on CurseForge</a></p>"
             elif state.get('public_checked') and state.get('version') and version(state['latest']) > version(state['version']):
-                notice = '<p role="status">A newer version is listed in the changelog. Waiting to confirm its server ZIP on CurseForge.</p>'
+                notice = f'<p role="status">ATM10 {html.escape(state["latest"])} available. Confirm and download the server ZIP from <a href="{PROJECT}/files/all">CurseForge Files</a>.</p>'
             refresh = '<meta http-equiv="refresh" content="30">'
             nonce = secrets.token_urlsafe(24)
             if self.can_control():

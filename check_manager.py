@@ -23,9 +23,9 @@ spec.loader.exec_module(manager)
 changelog = '## 📦 [8.10] - 🗓️ 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
 page = b'<a href="/minecraft/modpacks/all-the-mods-10/files/123"><span>ServerFiles-8.10.zip</span></a>'
 with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(page)]):
-    assert manager.public_release('8.9') == ('8.10', manager.PROJECT + '/files/123')
+    assert manager.public_release('8.9') == ('8.10', manager.PROJECT + '/files/123', None)
 with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(b'<html></html>')]):
-    assert manager.public_release('8.9') == ('8.10', None)
+    assert manager.public_release('8.9') == ('8.10', None, None)
 
 with socket.socket() as listener:
     listener.bind(('127.0.0.1', 0))
@@ -123,6 +123,12 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     assert 'server pack is available' in manager.check_result(check_state)
     assert 'up to date (ATM10 8.10)' in manager.check_result(dict(check_state, version='8.10'))
     assert check_state['public_pack'] == manager.PROJECT + '/files/123'
+    with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), OSError('HTTP 403')]):
+        manager.check_public(check_state)
+    assert check_state['latest'] == '8.10' and check_state['public_error'] is None
+    assert 'HTTP 403' in manager.check_result(check_state)
+    with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(listing)]):
+        manager.check_public(check_state)
     with patch.object(manager, 'urlopen', return_value=io.BytesIO(b'<html>Unexpected response</html>')):
         manager.check_public(check_state)
     assert 'Could not read a release version' in check_state['public_error']
