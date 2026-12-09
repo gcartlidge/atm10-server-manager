@@ -16,6 +16,9 @@ from urllib.parse import urlencode
 
 if sys.platform == 'win32':
     sys.modules['fcntl'] = ModuleType('fcntl')
+    sys.modules['fcntl'].LOCK_EX = 1
+    sys.modules['fcntl'].LOCK_NB = 2
+    sys.modules['fcntl'].flock = lambda *_: None
 spec = importlib.util.spec_from_file_location('manager', Path(__file__).with_name('atm10-manager.py'))
 manager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(manager)
@@ -133,7 +136,7 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
         manager.check_public(check_state)
     assert 'Could not read a release version' in check_state['public_error']
     assert check_state['public_pack'] == manager.PROJECT + '/files/123'
-    manager.save(state)
+    manager.save(state, latest='8.8')
 
     salt = bytes(32)
     password = b'test-dashboard-password'
@@ -159,7 +162,7 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 patch.object(manager, 'systemctl', return_value=type('Result', (), {'stdout': 'active'})()), \
                 patch.object(manager.subprocess, 'run', return_value=type('Journal', (), {'returncode': 0, 'stdout': 'There are 0 players\n'})()) as journal, \
                 patch.object(manager, 'control', return_value='Command sent') as handler, \
-                patch.object(manager.shutil, 'disk_usage', return_value=type('Disk', (), {'free': manager.GIB})()):
+                patch.object(manager.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 10 * manager.GIB})()):
             ready = threading.Event()
             original_bind = bind
             def signal_bind(*args):
@@ -198,6 +201,21 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 assert response.status == 200
                 token = re.search(r'name="token" value="([^"]+)"', body)
                 assert bool(token) == can_control
+                assert 'Upload server ZIP' in body
+                archive_buffer = io.BytesIO()
+                with manager.zipfile.ZipFile(archive_buffer, 'w') as pack:
+                    pack.writestr('run.sh', 'echo test')
+                data = archive_buffer.getvalue()
+                upload_headers = dict(login_headers, Cookie=headers['Cookie'], **{'X-Upload-Token': token[1], 'X-Pack-Version': '8.8', 'X-Upload-Id': 'a' * 32, 'X-Upload-Size': str(len(data))})
+                archive_path = base / 'incoming' / 'ServerFiles-8.8.zip'
+                # Send two chunks. The complete ZIP is published only on the final chunk.
+                for offset, chunk in [(0, data[:20]), (20, data[20:])]:
+                    upload_headers['X-Upload-Offset'] = str(offset)
+                    conn.request('POST', '/upload-pack', chunk, headers=upload_headers)
+                    response = conn.getresponse()
+                    assert response.status == 204, response.read()
+                    response.read()
+                assert archive_path.read_bytes() == data
                 assert ('without the leading slash' in body) == can_control
                 conn.request('GET', '/console', headers=headers)
                 response = conn.getresponse()

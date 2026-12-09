@@ -496,7 +496,10 @@ def tick(config, check_only=False):
             return
         save(state, checked_boot=boot_id, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
         try:
-            if keyfile.is_file():
+            known_version = state.get('latest', '')
+            local_ready = bool(manual and isinstance(known_version, str) and re.fullmatch(r'\d+(?:\.\d+)+', known_version) and
+                               (BASE / 'incoming' / f'ServerFiles-{known_version}.zip').is_file())
+            if keyfile.is_file() and not local_ready:
                 key = keyfile.read_text().strip()
                 target, server = release(key)
                 server['api_key'] = key
@@ -678,6 +681,57 @@ def dashboard(config, admin=False):
     cookie_name = 'atm10_admin_session' if admin else 'atm10_session'
 
     class Handler(BaseHTTPRequestHandler):
+        def upload_pack(self):
+            if not self.authenticated():
+                self.send_error(401)
+                return
+            if not secrets.compare_digest(self.headers.get('X-Upload-Token', '').encode(), token.encode()):
+                self.send_error(403)
+                return
+            try:
+                length, offset, total = (int(self.headers.get(name, '')) for name in
+                                         ('Content-Length', 'X-Upload-Offset', 'X-Upload-Size'))
+                target = self.headers.get('X-Pack-Version', '')
+                upload_id = self.headers.get('X-Upload-Id', '')
+                if not re.fullmatch(r'[A-Za-z0-9_-]{32}', upload_id) or not re.fullmatch(r'\d+(?:\.\d+)+', target) or not 0 < length <= 8 * 1024**2 or not 0 <= offset < total <= 8 * GIB or offset + length > total:
+                    raise ValueError('Invalid upload range or version.')
+                with (BASE / 'manager.lock').open('a') as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        self.send_error(409, 'Manager busy; retry this chunk.')
+                        return
+                    state = read(STATE)
+                    if target != state.get('latest') or not state.get('version') or version(target) <= version(state['version']) or state.get('pending'):
+                        raise ValueError('Refresh the page and select the latest server pack.')
+                    incoming = BASE / 'incoming'
+                    incoming.mkdir(exist_ok=True)
+                    archive = incoming / f'ServerFiles-{target}.zip'
+                    partial = incoming / f'ServerFiles-{target}.{upload_id}.part'
+                    if partial.is_symlink() or archive.is_symlink():
+                        raise ValueError('Invalid upload destination.')
+                    if offset and (not partial.is_file() or partial.stat().st_size != offset):
+                        raise ValueError('Upload position changed. Start the upload again.')
+                    if shutil.disk_usage(incoming).free < length + 2 * GIB:
+                        raise ValueError('Insufficient free disk space.')
+                    self.connection.settimeout(60)
+                    data = self.rfile.read(length)
+                    if len(data) != length:
+                        raise ValueError('Incomplete upload chunk.')
+                    with partial.open('wb' if offset == 0 else 'ab') as output:
+                        output.write(data)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    if offset + length == total:
+                        if not zipfile.is_zipfile(partial):
+                            raise ValueError('Uploaded file is not a readable ZIP archive.')
+                        os.replace(partial, archive)
+            except (ValueError, OSError) as error:
+                self.send_error(400, str(error))
+                return
+            self.send_response(204)
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
         def session_id(self):
             try:
                 cookie = SimpleCookie(self.headers.get('Cookie', '')).get(cookie_name)
@@ -745,12 +799,15 @@ def dashboard(config, admin=False):
             return self.headers.get('Host') == admin_host
 
         def do_POST(self):
-            if not self.can_control() or self.path not in {'/login', '/logout', '/control', '/listing'}:
+            if not self.can_control() or self.path not in {'/login', '/logout', '/control', '/listing', '/upload-pack'}:
                 self.send_error(404)
                 return
             origin = 'https://' + public_host if self.tunnel_host() else 'http://' + admin_host
             if self.headers.get('Origin') != origin:
                 self.send_error(403)
+                return
+            if self.path == '/upload-pack':
+                self.upload_pack()
                 return
             length = self.headers.get('Content-Length', '')
             max_length = 524288 if self.path == '/listing' else 4096
@@ -900,8 +957,10 @@ def dashboard(config, admin=False):
 <form class="listing-form" method="post" action="/listing"><input type="hidden" name="token" value="{token}"><input type="hidden" name="action" value="mini-reload"><button>Reload MiniMOTD</button></form><p id="listing-status" role="status"></p></article>'''
                 if state.get('version'):
                     notice += f'<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="upgrade">Try upgrade</button></form>'
-                    if not (BASE / 'curseforge.key').is_file():
-                        notice += '<p><small>Without an API key, download the official server ZIP and copy it to <code>~/.local/share/atm10-manager/incoming/</code> first.</small></p>'
+                    latest = state.get('latest')
+                    if latest and version(latest) > version(state['version']):
+                        ready = (BASE / 'incoming' / f'ServerFiles-{latest}.zip').is_file()
+                        notice += f'''<h2>Server pack</h2><article><p>{'ZIP ready for upgrade.' if ready else 'Download the official ZIP, then upload it here.'}</p><form id="pack-upload" data-version="{html.escape(latest, quote=True)}" data-token="{token}" data-upload-id="{nonce}"><label for="pack-file">ServerFiles-{html.escape(latest)}.zip</label><input id="pack-file" type="file" accept=".zip,application/zip" required><button>Upload server ZIP</button></form><progress id="pack-progress" max="100" value="0" style="width:100%"></progress><p id="pack-status" role="status"></p></article>'''
                 else:
                     notice += '<p><button disabled>Try upgrade</button> <small>Requires a confirmed installed version.</small></p>'
                 controls = f'''<h2>Server controls</h2><article><p id="command-status" role="status">{html.escape(message)}</p>
@@ -911,6 +970,41 @@ def dashboard(config, admin=False):
 <h2>Live console</h2><article><small id="console-status" role="status">Connecting to the Minecraft journal…</small><pre id="console-output" tabindex="0" aria-label="Recent Minecraft output"></pre></article>
 <script nonce="{nonce}">
 const output = document.getElementById('console-output');
+const packForm = document.getElementById('pack-upload');
+if (packForm) packForm.addEventListener('submit', async event => {{
+    event.preventDefault();
+    const file = document.getElementById('pack-file').files[0];
+    const feedback = document.getElementById('pack-status');
+    const progress = document.getElementById('pack-progress');
+    const button = packForm.querySelector('button');
+    if (!file || file.name !== `ServerFiles-${{packForm.dataset.version}}.zip` || !file.size || file.size > 8 * 1024**3) {{
+        feedback.textContent = 'Select the matching official server ZIP (up to 8 GiB).';
+        return;
+    }}
+    button.disabled = true;
+    progress.value = 0;
+    try {{
+        for (let offset = 0; offset < file.size;) {{
+            const chunk = file.slice(offset, offset + 8 * 1024**2);
+            const headers = {{'Content-Type': 'application/octet-stream', 'X-Upload-Token': packForm.dataset.token, 'X-Pack-Version': packForm.dataset.version, 'X-Upload-Id': packForm.dataset.uploadId, 'X-Upload-Offset': String(offset), 'X-Upload-Size': String(file.size)}};
+            feedback.textContent = `Uploading ${{Math.floor(100 * offset / file.size)}}%…`;
+            let response;
+            for (let attempt = 0; attempt < 10; attempt++) {{
+                response = await fetch('/upload-pack', {{method: 'POST', headers, body: chunk}});
+                if (response.status !== 409) break;
+                await new Promise(resolve => setTimeout(resolve, 2000));
+            }}
+            if (!response.ok) throw new Error(`Upload failed (HTTP ${{response.status}}).`);
+            offset += chunk.size;
+            progress.value = 100 * offset / file.size;
+        }}
+        feedback.textContent = 'Upload complete. Click Try upgrade when ready.';
+    }} catch (error) {{
+        feedback.textContent = error.message + ' Select the file and retry.';
+    }} finally {{
+        button.disabled = false;
+    }}
+}});
 const status = document.getElementById('console-status');
 const commandForm = document.getElementById('command-form');
 const commandStatus = document.getElementById('command-status');
