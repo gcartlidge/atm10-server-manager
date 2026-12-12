@@ -89,7 +89,8 @@ StartLimitBurst=3
 [Service]
 WorkingDirectory=%h/serverfiles
 ExecStart=/usr/bin/python3 %h/.local/share/atm10-manager/manager.py launch
-Restart=on-failure
+Environment=ATM10_RESTART=false
+Restart=always
 RestartSec=30s
 KillMode=control-group
 KillSignal=SIGINT

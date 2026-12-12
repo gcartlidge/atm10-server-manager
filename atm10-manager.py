@@ -1046,6 +1046,8 @@ refreshConsole();
 
 
 def launch():
+    # The service manager handles restarts. Never let the pack launcher loop on stop.
+    os.environ['ATM10_RESTART'] = 'false'
     try:
         os.mkfifo(CONSOLE, 0o600)
     except FileExistsError:

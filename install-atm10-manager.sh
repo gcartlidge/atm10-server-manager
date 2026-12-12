@@ -1093,6 +1093,8 @@ refreshConsole();
 
 
 def launch():
+    # The service manager handles restarts. Never let the pack launcher loop on stop.
+    os.environ['ATM10_RESTART'] = 'false'
     try:
         os.mkfifo(CONSOLE, 0o600)
     except FileExistsError:
@@ -1211,7 +1213,8 @@ StartLimitBurst=3
 [Service]
 WorkingDirectory=%h/serverfiles
 ExecStart=/usr/bin/python3 %h/.local/share/atm10-manager/manager.py launch
-Restart=on-failure
+Environment=ATM10_RESTART=false
+Restart=always
 RestartSec=30s
 KillMode=control-group
 KillSignal=SIGINT
