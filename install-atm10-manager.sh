@@ -345,6 +345,40 @@ def start():
     systemctl('start', UNIT)
 
 
+def full_backup(state, config):
+    was_running = active()
+    save(state, backup_requested=False, backup_activity='Checking available space for full backup.')
+    try:
+        if not was_running and status(config) is not None:
+            raise RuntimeError('Minecraft is responding outside the service. Stop it cleanly first.')
+        size = int(subprocess.run(['du', '-sb', str(LIVE)], check=True, capture_output=True, text=True, timeout=120).stdout.split()[0])
+        if shutil.disk_usage(BASE).free < size + 2 * GIB:
+            raise RuntimeError('Insufficient free space for a full server backup plus 2 GiB reserve.')
+        root = BASE / 'manual-backups'
+        root.mkdir(exist_ok=True)
+        folder = Path(tempfile.mkdtemp(prefix=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%SZ-'), dir=root))
+        save(state, backup_in_progress={'restart': was_running}, backup_activity='Stopping Minecraft to save the world.')
+        stopped = False
+        try:
+            stop()
+            stopped = True
+            save(state, backup_activity='Copying the full server installation. Please wait.')
+            destination = folder / 'server'
+            shutil.copytree(LIVE, destination, symlinks=True)
+            subprocess.run(['sync', '-f', str(destination)], check=True, timeout=300)
+            save(state, last_manual_backup=str(destination), backup_activity='Full backup saved.')
+        except Exception:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        finally:
+            if was_running and stopped:
+                start()
+            save(state, backup_in_progress=None)
+    except Exception as error:
+        save(state, backup_activity=f'Backup interrupted or failed: {error}'[:350])
+        raise
+
+
 def recover(state):
     pending = state['pending']
     previous = Path(pending['stage'])
@@ -460,6 +494,14 @@ def tick(config, check_only=False):
             return
         if state.get('pending'):
             recover(state)
+            return
+        if state.get('backup_in_progress'):
+            if state['backup_in_progress']['restart'] and not active():
+                start()
+            save(state, backup_in_progress=None, backup_activity='Backup operation was interrupted. Check the last completed snapshot.')
+            return
+        if state.get('backup_requested'):
+            full_backup(state, config)
             return
         if active():
             uptime = systemctl('show', '-p', 'ActiveEnterTimestampMonotonic', '--value', UNIT).stdout.strip()
@@ -623,6 +665,13 @@ def control(action, command):
         state = read(STATE)
         if state.get('pending'):
             raise ValueError('An update is awaiting rollback. Try again after recovery.')
+        if state.get('backup_requested') or state.get('backup_in_progress'):
+            raise ValueError('A full backup is queued or in progress. Wait until it finishes.')
+        if action == 'backup':
+            if state.get('upgrade_requested'):
+                raise ValueError('An upgrade is queued. Wait until it finishes.')
+            save(state, backup_requested=True, backup_activity='Full backup queued.')
+            return 'Full backup queued. Check Backup activity below.'
         mini_dir = LIVE / MINIMOTD_DIR
         mini_config = mini_dir / 'main.conf'
         if action.startswith('mini-') and not mini_config.is_file():
@@ -877,7 +926,8 @@ def dashboard(config, admin=False):
                 except (OSError, RuntimeError, subprocess.TimeoutExpired):
                     self.send_error(503, 'Minecraft journal unavailable')
                     return
-                payload = json.dumps({'output': result.stdout[-65536:]}).encode()
+                state = read(STATE)
+                payload = json.dumps({'output': result.stdout[-65536:], 'backup_activity': state.get('backup_activity', 'No manual backup yet.'), 'last_manual_backup': state.get('last_manual_backup', '')}).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json; charset=utf-8')
                 self.send_header('Cache-Control', 'no-store')
@@ -965,6 +1015,7 @@ def dashboard(config, admin=False):
                     notice += '<p><button disabled>Try upgrade</button> <small>Requires a confirmed installed version.</small></p>'
                 controls = f'''<h2>Server controls</h2><article><p id="command-status" role="status">{html.escape(message)}</p>
 <form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="start">Start</button> <button name="action" value="stop">Stop</button> <a href="/">Refresh status</a></form>
+<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="backup">Create full backup</button><small>Briefly stops Minecraft, copies the entire server, then restarts it if previously running.</small></form><p id="backup-activity" role="status">{html.escape(state.get('backup_activity', 'No manual backup yet.'))}</p><small id="manual-backup-path" style="overflow-wrap:anywhere">{html.escape(state.get('last_manual_backup', ''))}</small>
 <form id="command-form" method="post" action="/control"><input type="hidden" name="token" value="{token}"><label for="command">Minecraft command</label><input id="command" name="command" placeholder="list" aria-describedby="command-help" maxlength="1024" required autocomplete="off"><button name="action" value="command">Run command</button></form>
 <small id="command-help">Enter commands without the leading slash, for example <code>list</code> or <code>say Hello</code>.</small></article>
 <h2>Live console</h2><article><small id="console-status" role="status">Connecting to the Minecraft journal…</small><pre id="console-output" tabindex="0" aria-label="Recent Minecraft output"></pre></article>
@@ -1058,6 +1109,8 @@ async function refreshConsole() {{
         const response = await fetch('/console', {{cache: 'no-store'}});
         if (!response.ok) throw new Error('Console unavailable');
         const data = await response.json();
+        document.getElementById('backup-activity').textContent = data.backup_activity;
+        document.getElementById('manual-backup-path').textContent = data.last_manual_backup;
         const follow = output.scrollHeight - output.scrollTop - output.clientHeight < 24;
         if (output.textContent !== data.output) {{
             output.textContent = data.output;

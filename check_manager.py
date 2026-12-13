@@ -96,6 +96,16 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     assert state['version'] == '8.7' and state['blocked'] == '8.8' and not state['pending']
     assert (live / 'world/level.dat').read_text() == 'original'
     assert json.loads((base / 'state.json').read_text()) == state
+    backup_config = dict(config, timezone='Europe/London')
+    with patch.object(manager.subprocess, 'run', return_value=type('Result', (), {'stdout': '1024 server'})()), \
+         patch.object(manager, 'stop') as stopped, patch.object(manager, 'start') as started:
+        manager.full_backup(state, backup_config)
+        stopped.assert_called_once()
+        started.assert_called_once()
+    manual = Path(state['last_manual_backup'])
+    assert (manual / 'world/level.dat').read_text() == 'original'
+    assert state['backup_activity'] == 'Full backup saved.' and state['backup_in_progress'] is None
+    assert Path(state['backup']).is_dir()
     props = live / 'server.properties'
     props.write_bytes(b'level-name=world\r\nmotd=Old\r\nserver-port=25565\r\n')
     manager.save_motd(' §aHello 🙂\nworld\\')

@@ -24,6 +24,8 @@ The default update window is 03:00–06:00 Europe/London. You can edit the windo
 
 ## Dashboard and logs
 
+Use **Create full backup** before major in-game changes. The manager checks free space, gracefully stops Minecraft, copies the complete server directory into `~/.local/share/atm10-manager/manual-backups/`, and starts Minecraft again if it was running. Watch the backup activity and completed path on the dashboard. Manual backups are retained independently of upgrade rollback snapshots and are not automatically deleted.
+
 The installer prompts for a dashboard username and password on the first install or upgrade with authentication. Sign in on the dashboard page to access the controls and live console. Existing credentials continue to work. Sessions expire after eight hours or when the dashboard service restarts. The server stores only its salted password hash in `~/.local/share/atm10-manager/dashboard-auth.json`.
 
 For Cloudflare Tunnel, set the dashboard's public hostname at the installer prompt or set `dashboard_public_host` in `~/.local/share/atm10-manager/settings.json` and restart `atm10-admin.service`. If `cloudflared` runs on the Minecraft host, route that hostname to `http://127.0.0.1:8766` and leave the HTTP Host Header override blank so the dashboard can verify the public hostname. Use HTTPS in your browser. The admin listener stays on loopback. The LAN dashboard uses plain HTTP, so use the HTTPS or SSH-tunnel URL when entering credentials.
