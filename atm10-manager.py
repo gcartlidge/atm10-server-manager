@@ -298,6 +298,38 @@ def start():
     systemctl('start', UNIT)
 
 
+def backup_status(state):
+    activity = state.get('backup_activity', '')
+    if state.get('backup_in_progress'):
+        if activity == 'Full backup saved.':
+            return 'Backup saved. Finishing server restart.'
+        if activity in ('Stopping Minecraft to save the world.',
+                        'Copying the full server installation. Please wait.'):
+            return activity
+        return 'Full backup in progress.'
+    if state.get('backup_requested'):
+        return 'Full backup queued.'
+    if activity.startswith(('Backup interrupted', 'Backup operation was interrupted')):
+        return activity
+    if activity in ('Full backup saved.',):
+        return activity
+    if activity:
+        return 'No backup pending.'
+    return 'No backup pending.' if state.get('last_manual_backup') else 'No manual backup yet.'
+
+
+def backup_date(state):
+    if state.get('last_manual_backup_at'):
+        return state['last_manual_backup_at']
+    # Legacy snapshots have the UTC start time in their folder name.
+    folder = Path(state.get('last_manual_backup') or '').parent.name
+    try:
+        stamp = dt.datetime.strptime(folder[:16], '%Y%m%d-%H%M%SZ')
+        return stamp.strftime('%Y-%m-%d %H:%M:%S UTC (backup started)')
+    except ValueError:
+        return ''
+
+
 def full_backup(state, config):
     was_running = active()
     save(state, backup_requested=False, backup_activity='Checking available space for full backup.')
@@ -319,7 +351,8 @@ def full_backup(state, config):
             destination = folder / 'server'
             shutil.copytree(LIVE, destination, symlinks=True)
             subprocess.run(['sync', '-f', str(destination)], check=True, timeout=300)
-            save(state, last_manual_backup=str(destination), backup_activity='Full backup saved.')
+            save(state, last_manual_backup=str(destination), backup_activity='Full backup saved.',
+                 last_manual_backup_at=dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC'))
         except Exception:
             shutil.rmtree(folder, ignore_errors=True)
             raise
@@ -893,7 +926,7 @@ def dashboard(config, admin=False):
                     self.send_error(503, 'Minecraft journal unavailable')
                     return
                 state = read(STATE)
-                payload = json.dumps({'output': result.stdout[-65536:], 'backup_activity': state.get('backup_activity', 'No manual backup yet.'), 'last_manual_backup': state.get('last_manual_backup', '')}).encode()
+                payload = json.dumps({'output': result.stdout[-65536:], 'backup_activity': backup_status(state), 'last_manual_backup': state.get('last_manual_backup', ''), 'last_manual_backup_at': backup_date(state)}).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json; charset=utf-8')
                 self.send_header('Cache-Control', 'no-store')
@@ -981,7 +1014,7 @@ def dashboard(config, admin=False):
                     notice += '<p><button disabled>Try upgrade</button> <small>Requires a confirmed installed version.</small></p>'
                 controls = f'''<h2>Server controls</h2><article><p id="command-status" role="status">{html.escape(message)}</p>
 <form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="start">Start</button> <button name="action" value="stop">Stop</button> <a href="/">Refresh status</a></form>
-<form id="backup-form" method="post" action="/control"><input type="hidden" name="token" value="{token}"><input type="hidden" name="command" value="{nonce}"><button name="action" value="backup">Create full backup</button><small>Briefly stops Minecraft, copies the entire server, then restarts it if previously running.</small></form><p id="backup-activity" role="status">{html.escape(state.get('backup_activity', 'No manual backup yet.'))}</p><small id="manual-backup-path" style="overflow-wrap:anywhere">{html.escape(state.get('last_manual_backup', ''))}</small>
+<form id="backup-form" method="post" action="/control"><input type="hidden" name="token" value="{token}"><input type="hidden" name="command" value="{nonce}"><button name="action" value="backup">Create full backup</button><small>Briefly stops Minecraft, copies the entire server, then restarts it if previously running.</small></form><p id="backup-activity" role="status">{html.escape(backup_status(state))}</p><p>Last successful backup: <span id="manual-backup-date">{html.escape(backup_date(state) or "Not recorded")}</span></p><small id="manual-backup-path" style="overflow-wrap:anywhere">{html.escape(state.get('last_manual_backup', ''))}</small>
 <form id="command-form" method="post" action="/control"><input type="hidden" name="token" value="{token}"><label for="command">Minecraft command</label><input id="command" name="command" placeholder="list" aria-describedby="command-help" maxlength="1024" required autocomplete="off"><button name="action" value="command">Run command</button></form>
 <small id="command-help">Enter commands without the leading slash, for example <code>list</code> or <code>say Hello</code>.</small></article>
 <h2>Live console</h2><article><small id="console-status" role="status">Connecting to the Minecraft journal…</small><pre id="console-output" tabindex="0" aria-label="Recent Minecraft output"></pre></article>
@@ -1076,6 +1109,7 @@ async function refreshConsole() {{
         if (!response.ok) throw new Error('Console unavailable');
         const data = await response.json();
         document.getElementById('backup-activity').textContent = data.backup_activity;
+        document.getElementById('manual-backup-date').textContent = data.last_manual_backup_at || 'Not recorded';
         document.getElementById('manual-backup-path').textContent = data.last_manual_backup;
         const follow = output.scrollHeight - output.scrollTop - output.clientHeight < 24;
         if (output.textContent !== data.output) {{

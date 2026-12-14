@@ -105,6 +105,12 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     manual = Path(state['last_manual_backup'])
     assert (manual / 'world/level.dat').read_text() == 'original'
     assert state['backup_activity'] == 'Full backup saved.' and state['backup_in_progress'] is None
+    assert state['last_manual_backup_at'].endswith(' UTC')
+    assert manager.backup_status(dict(state, backup_activity='Full backup queued.')) == 'No backup pending.'
+    assert manager.backup_status(dict(state, backup_requested=True)) == 'Full backup queued.'
+    assert manager.backup_status(dict(state, backup_in_progress={'restart': True})) == 'Backup saved. Finishing server restart.'
+    assert manager.backup_status(dict(state, backup_activity='Backup interrupted or failed: disk')) == 'Backup interrupted or failed: disk'
+    assert manager.backup_date({'last_manual_backup': '/tmp/20261214-000812Z-test/server'}) == '2026-12-14 00:08:12 UTC (backup started)'
     assert Path(state['backup']).is_dir()
     request_id = 'a' * 32
     assert 'queued' in manager.control('backup', request_id)
