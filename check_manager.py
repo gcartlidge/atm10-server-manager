@@ -106,6 +106,13 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     assert (manual / 'world/level.dat').read_text() == 'original'
     assert state['backup_activity'] == 'Full backup saved.' and state['backup_in_progress'] is None
     assert Path(state['backup']).is_dir()
+    request_id = 'a' * 32
+    assert 'queued' in manager.control('backup', request_id)
+    state = manager.read(manager.STATE)
+    assert state['backup_requested']
+    manager.save(state, backup_requested=False)
+    assert 'already been accepted' in manager.control('backup', request_id)
+    assert not manager.read(manager.STATE)['backup_requested']
     props = live / 'server.properties'
     props.write_bytes(b'level-name=world\r\nmotd=Old\r\nserver-port=25565\r\n')
     manager.save_motd(' §aHello 🙂\nworld\\')

@@ -665,12 +665,19 @@ def control(action, command):
         state = read(STATE)
         if state.get('pending'):
             raise ValueError('An update is awaiting rollback. Try again after recovery.')
+        if action == 'backup':
+            if not re.fullmatch(r'[A-Za-z0-9_-]{32}', command):
+                raise ValueError('Refresh the dashboard before creating a backup.')
+            if command in state.get('manual_backup_request_ids', []):
+                return 'This backup request has already been accepted.'
         if state.get('backup_requested') or state.get('backup_in_progress'):
             raise ValueError('A full backup is queued or in progress. Wait until it finishes.')
         if action == 'backup':
             if state.get('upgrade_requested'):
                 raise ValueError('An upgrade is queued. Wait until it finishes.')
-            save(state, backup_requested=True, backup_activity='Full backup queued.')
+            recent = state.get('manual_backup_request_ids', [])
+            save(state, backup_requested=True, backup_activity='Full backup queued.',
+                 manual_backup_request_ids=(recent + [command])[-128:])
             return 'Full backup queued. Check Backup activity below.'
         mini_dir = LIVE / MINIMOTD_DIR
         mini_config = mini_dir / 'main.conf'
@@ -900,6 +907,12 @@ def dashboard(config, admin=False):
                 self.send_header('Content-Length', str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+            elif form.get('action', [''])[0] == 'backup':
+                self.send_response(303)
+                self.send_header('Location', '/')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
             else:
                 self.render(message)
 
@@ -1015,7 +1028,7 @@ def dashboard(config, admin=False):
                     notice += '<p><button disabled>Try upgrade</button> <small>Requires a confirmed installed version.</small></p>'
                 controls = f'''<h2>Server controls</h2><article><p id="command-status" role="status">{html.escape(message)}</p>
 <form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="start">Start</button> <button name="action" value="stop">Stop</button> <a href="/">Refresh status</a></form>
-<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="backup">Create full backup</button><small>Briefly stops Minecraft, copies the entire server, then restarts it if previously running.</small></form><p id="backup-activity" role="status">{html.escape(state.get('backup_activity', 'No manual backup yet.'))}</p><small id="manual-backup-path" style="overflow-wrap:anywhere">{html.escape(state.get('last_manual_backup', ''))}</small>
+<form id="backup-form" method="post" action="/control"><input type="hidden" name="token" value="{token}"><input type="hidden" name="command" value="{nonce}"><button name="action" value="backup">Create full backup</button><small>Briefly stops Minecraft, copies the entire server, then restarts it if previously running.</small></form><p id="backup-activity" role="status">{html.escape(state.get('backup_activity', 'No manual backup yet.'))}</p><small id="manual-backup-path" style="overflow-wrap:anywhere">{html.escape(state.get('last_manual_backup', ''))}</small>
 <form id="command-form" method="post" action="/control"><input type="hidden" name="token" value="{token}"><label for="command">Minecraft command</label><input id="command" name="command" placeholder="list" aria-describedby="command-help" maxlength="1024" required autocomplete="off"><button name="action" value="command">Run command</button></form>
 <small id="command-help">Enter commands without the leading slash, for example <code>list</code> or <code>say Hello</code>.</small></article>
 <h2>Live console</h2><article><small id="console-status" role="status">Connecting to the Minecraft journal…</small><pre id="console-output" tabindex="0" aria-label="Recent Minecraft output"></pre></article>
