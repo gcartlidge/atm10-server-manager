@@ -26,7 +26,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 import zipfile
 import zlib
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 HOME = Path.home()
@@ -501,6 +501,11 @@ def tick(config, check_only=False):
                     stop()
                     start()
                 return
+            if responding and (minutes := sample_interval(config)):
+                try:
+                    diagnostic_command('sample', minutes * 60 - 5)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
             if responding and not state.get('seen_healthy'):
                 save(state, seen_healthy=True)
         keyfile = BASE / 'curseforge.key'
@@ -701,10 +706,81 @@ def control(action, command):
         if action == 'stop' or (action == 'command' and command.strip().removeprefix('/').lower() in {'stop', 'minecraft:stop'}):
             stop()
             return 'Minecraft stopped.'
+        if action in DIAG_COMMANDS:
+            diagnostic_command(action, 150 if action == 'profile' else 15)
+            if action == 'profile':
+                return 'Spark profile requested. Refresh this page after two minutes for the report link, or check Live console for errors.'
+            return 'Timing sample requested. Refresh in a few seconds.'
         if action == 'command':
             console(command)
             return 'Command sent. Its output appears in the Minecraft service log.'
         raise ValueError('Unknown action.')
+
+
+def sample_interval(config):
+    try:
+        return max(0, min(60, int(config.get('statistics_sample_minutes', 15))))
+    except (TypeError, ValueError):
+        return 15
+
+
+DIAG_COMMANDS = {'sample': 'spark tps', 'profile': 'spark profiler start --timeout 120'}
+LOGIN_RE = re.compile(r'\[minecraft/(?:PlayerList|MinecraftServer)\]: ([A-Za-z0-9_]{1,16}) joined the game\s*$')
+PROFILE_RE = re.compile(r'https://spark\.lucko\.me/([A-Za-z0-9]{5,32})(?=\s|$)')
+TPS_RE = re.compile(r'\*?\s*(\d+(?:\.\d+)?)')
+ANSI_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|§[0-9a-fk-or]', re.I)
+
+
+def diagnostic_command(action, interval):
+    marker = BASE / ('diagnostic-' + action)
+    if marker.exists() and time.time() - marker.stat().st_mtime < interval:
+        raise ValueError('Please wait before requesting another ' + ('profile.' if action == 'profile' else 'timing sample.'))
+    console(DIAG_COMMANDS[action])
+    marker.touch()
+
+
+def parse_statistics(lines):
+    logins, samples, profiles = {}, [], {}
+    pending = None
+    for line in lines.splitlines():
+        stamp, _, message = line.partition(' ')
+        if not re.fullmatch(r'\d{9,12}(?:\.\d{1,6})?', stamp):
+            continue
+        stamp = float(stamp)
+        message = ANSI_RE.sub('', message)
+        match = LOGIN_RE.search(message)
+        if match:
+            name = match[1]
+            record = logins.setdefault(name.lower(), [name, 0, stamp])
+            record[1] += 1
+            record[2] = stamp
+        if '[⚡]' not in message:
+            continue
+        msg = message.split('[⚡]', 1)[1].strip()
+        if (match := PROFILE_RE.fullmatch(msg)):
+            profiles[match[1]] = stamp
+        if msg.startswith('TPS from last'):
+            pending = {'at': stamp}
+        elif pending and 0 <= stamp - pending['at'] <= 10:
+            if re.fullmatch(r'\*?\d+(?:\.\d+)?(?:,\s*\*?\d+(?:\.\d+)?){4}', msg):
+                pending['tps'] = float(TPS_RE.findall(msg)[2])
+            elif 'tps' in pending and re.fullmatch(r'[0-9./; ]+', msg) and ';' in msg:
+                fields = msg.split(';')[-1].strip().split('/')
+                if len(fields) == 4 and all(re.fullmatch(r'\d+(?:\.\d+)?', n) for n in fields):
+                    samples.append(dict(pending, median=float(fields[1]), p95=float(fields[2])))
+                    pending = None
+    return logins, samples, profiles
+
+
+def statistics():
+    result = subprocess.run(['journalctl', '--user', '-u', UNIT, '--since', '24 hours ago',
+                             '--no-pager', '-o', 'short-unix', '-n', '10001',
+                             '--grep', r'joined the game|⚡'],
+                            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=8)
+    if result.returncode == 1 and not result.stderr.strip() and result.stdout.strip() in ('', '-- No entries --'):
+        return {}, [], {}, False
+    result.check_returncode()
+    return (*parse_statistics(result.stdout), len(result.stdout.splitlines()) >= 10001)
 
 
 def dashboard(config, admin=False):
@@ -893,6 +969,8 @@ def dashboard(config, admin=False):
                 self.send_header('Content-Length', str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+            elif form.get('action', [''])[0] in DIAG_COMMANDS:
+                self.render_statistics(message)
             elif form.get('action', [''])[0] == 'backup':
                 self.send_response(303)
                 self.send_header('Location', '/')
@@ -935,6 +1013,9 @@ def dashboard(config, admin=False):
                 self.end_headers()
                 self.wfile.write(payload)
                 return
+            if self.path == '/statistics':
+                self.render_statistics()
+                return
             if self.path != '/':
                 self.send_error(404)
                 return
@@ -942,6 +1023,49 @@ def dashboard(config, admin=False):
                 self.send_error(403)
                 return
             self.render()
+
+        def render_statistics(self, message=''):
+            try:
+                zone = ZoneInfo(config.get('timezone', 'Europe/London'))
+            except ZoneInfoNotFoundError:
+                zone = dt.timezone.utc
+            minutes = sample_interval(config)
+            cadence = f'Sampled about every {minutes} minutes while Minecraft is responding.' if minutes else 'Scheduled samples are off.'
+
+            def date(stamp):
+                return dt.datetime.fromtimestamp(stamp, zone).strftime('%d %b %H:%M:%S %Z')
+
+            try:
+                login, samples, reports, capped = statistics()
+                note = ('Journal result capped; counts may be incomplete.' if capped else
+                        'Counts are based on retained Minecraft journal entries.')
+            except (OSError, subprocess.SubprocessError):
+                login, samples, reports = {}, [], {}
+                note = 'Minecraft journal unavailable; try again shortly.'
+            players = ''.join(f'<tr><td>{html.escape(name)}</td><td>{count}</td><td>{date(last)}</td></tr>'
+                              for name, count, last in sorted(login.values(), key=lambda r: -r[2]))
+            timing = ''.join(f'<tr><td>{date(r["at"])}</td><td>{r["tps"]:g}</td><td>{r["median"]:g}</td><td>{r["p95"]:g}</td></tr>'
+                             for r in reversed(samples))
+            links = ''.join(f'<li><a href="https://spark.lucko.me/{key}" rel="noreferrer">Spark report — {date(stamp)}</a></li>'
+                            for key, stamp in sorted(reports.items(), key=lambda r: -r[1]))
+            body = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Server statistics</title>
+<style>body{{background:#101813;color:#e8f2e9;font:16px system-ui;margin:0}}main{{max-width:900px;margin:5vh auto;padding:0 20px}}a{{color:#ceefae}}h1{{font-size:clamp(2rem,7vw,3.5rem);margin:12px 0}}h2{{margin-top:32px}}article{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:16px;overflow:auto}}table{{border-collapse:collapse;width:100%;text-align:left;font-variant-numeric:tabular-nums}}th,td{{padding:8px;border-bottom:1px solid #314638}}button{{background:#ceefae;color:#101813;border:1px solid #64836b;border-radius:6px;padding:8px 12px;font:inherit;margin:4px 4px 4px 0;cursor:pointer}}small{{color:#a2b9a7}}</style>
+<main><nav><a href="/">Dashboard</a> · <a href="/statistics">Refresh statistics</a></nav><h1>Server statistics</h1>
+<p>Last 24 hours · {html.escape(note)}</p>
+<h2>Player logins</h2><article><p><strong>{len(login)}</strong> unique players · <strong>{sum(r[1] for r in login.values())}</strong> joins</p>
+{f'<table><thead><tr><th>Player</th><th>Joins</th><th>Last seen joining</th></tr></thead><tbody>{players}</tbody></table>' if players else '<p>No joins found in the retained journal.</p>'}</article>
+<h2>Tick timings</h2><article><p>{cadence} Target: 20 TPS and 50 ms per tick or less.</p>
+<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="sample">Sample now</button><button name="action" value="profile">Run 2-minute Spark profile</button></form>
+<p role="status">{html.escape(message)}</p><small>Timed profiles run only on request and upload results to Spark.</small>
+{f'<table><thead><tr><th>Sample time</th><th>1-min TPS</th><th>Median ms</th><th>95th percentile ms</th></tr></thead><tbody>{timing}</tbody></table>' if timing else '<p>No timing samples found yet.</p>'}</article>
+<h2>Spark reports</h2><article>{f'<ul>{links}</ul>' if links else '<p>No Spark reports found in the last 24 hours.</p>'}</article></main></html>""".encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def render(self, message=''):
             state = read(STATE)
@@ -1129,7 +1253,7 @@ refreshConsole();
 <style>body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui}}main{{max-width:900px;margin:8vh auto;padding:0 20px}}h1{{font-size:clamp(36px,8vw,64px);margin:0 0 25px;letter-spacing:-.06em}}h2{{margin-top:32px}}section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}article,dl{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:18px}}small,dt{{color:#a2b9a7}}strong{{display:block;margin-top:8px;color:#ceefae;font-size:24px}}dl{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}dd{{margin:0;overflow-wrap:anywhere}}@media(max-width:540px){{dl{{grid-template-columns:1fr}}dd{{margin-bottom:8px}}}}</style>
 <style>form{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}}button,input:not([type=hidden]){{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #64836b}}button{{color:#101813;background:#ceefae;cursor:pointer}}input:not([type=hidden]){{background:#101813;color:#e8f2e9;flex:1;min-width:140px}}a{{color:#ceefae}}pre{{height:19rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#101813;padding:12px;border-radius:6px;margin-bottom:0}}</style>
 <style>textarea{{background:#101813;color:#e8f2e9;border:1px solid #64836b;border-radius:6px;font:inherit;padding:8px;flex:1;min-width:min(180px,100%)}}</style>
-<main><form method="post" action="/logout"><input type="hidden" name="token" value="{token}"><button>Sign out</button></form><h1>ATM10 server</h1><section>{metrics}</section>{notice}{listing}{controls}<h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
+<main><form method="post" action="/logout"><input type="hidden" name="token" value="{token}"><button>Sign out</button></form><h1>ATM10 server</h1><nav><a href="/statistics">Server statistics</a></nav><section>{metrics}</section>{notice}{listing}{controls}<h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')

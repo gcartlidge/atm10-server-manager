@@ -23,6 +23,28 @@ spec = importlib.util.spec_from_file_location('manager', Path(__file__).with_nam
 manager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(manager)
 
+def stat_line(seconds, text):
+    return f'{seconds} georgehosting java[1373]: {text}'
+
+
+stamp = 1797348060
+spark = '[minecraft/MinecraftServer]: [\u26a1] '
+entries = [
+    stat_line(stamp, '[minecraft/PlayerList]: George joined the game'),
+    stat_line(stamp+1, '[minecraft/MinecraftServer]: George joined the game'),
+    stat_line(stamp+2, spark+'TPS from last 5s, 10s, 1m, 5m, 15m:'),
+    stat_line(stamp+2, spark+'7.4, 8.9, 9.4, 9.1, 10.1'),
+    stat_line(stamp+2, spark+'Tick durations (min/med/95%ile/max ms) from last 10s, 1m:'),
+    stat_line(stamp+2, spark+'79.9/115.6/189.1/255.1; 79.9/126.0/183.8/296.6'),
+    stat_line(stamp+121, spark+'https://spark.lucko.me/abc1234'),
+]
+logins, samples, reports = manager.parse_statistics('\n'.join(entries))
+assert logins == {'george': ['George', 2, stamp+1]}
+assert samples == [{'at': stamp+2, 'tps': 9.4, 'median': 126.0, 'p95': 183.8}]
+assert reports == {'abc1234': stamp+121}
+assert manager.sample_interval({}) == 15
+assert manager.sample_interval({'statistics_sample_minutes': 0}) == 0
+
 changelog = '## 📦 [8.10] - 🗓️ 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
 page = b'<a href="/minecraft/modpacks/all-the-mods-10/files/123"><span>ServerFiles-8.10.zip</span></a>'
 with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(page)]):
@@ -183,7 +205,7 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
         can_control = True
         with patch.object(manager, 'ThreadingHTTPServer', bind), patch.object(manager, 'status', return_value=0), \
                 patch.object(manager, 'systemctl', return_value=type('Result', (), {'stdout': 'active'})()), \
-                patch.object(manager.subprocess, 'run', return_value=type('Journal', (), {'returncode': 0, 'stdout': 'There are 0 players\n'})()) as journal, \
+                patch.object(manager.subprocess, 'run', return_value=manager.subprocess.CompletedProcess([], 0, 'There are 0 players\n', '')) as journal, \
                 patch.object(manager, 'control', return_value='Command sent') as handler, \
                 patch.object(manager.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 10 * manager.GIB})()):
             ready = threading.Event()
@@ -208,6 +230,10 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 response = conn.getresponse()
                 assert response.status == 401
                 response.read()
+                conn.request('GET', '/statistics', headers=headers)
+                response = conn.getresponse()
+                assert response.status == 401
+                response.read()
                 login_headers = dict(headers, Origin=('https://' if tunnel else 'http://') + headers['Host'])
                 conn.request('POST', '/login', urlencode({'username': 'george', 'password': 'wrong'}), headers=login_headers)
                 response = conn.getresponse()
@@ -225,6 +251,12 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 token = re.search(r'name="token" value="([^"]+)"', body)
                 assert bool(token) == can_control
                 assert 'Upload server ZIP' in body
+                assert 'href="/statistics"' in body
+                conn.request('GET', '/statistics', headers=headers)
+                response = conn.getresponse()
+                assert response.status == 200
+                assert b'Run 2-minute Spark profile' in response.read()
+                journal.reset_mock()
                 archive_buffer = io.BytesIO()
                 with manager.zipfile.ZipFile(archive_buffer, 'w') as pack:
                     pack.writestr('run.sh', 'echo test')

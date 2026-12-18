@@ -48,3 +48,15 @@ journalctl --user -u atm10-manager.service -n 50
 Run `python3 build_installer.py` to regenerate the standalone installer and `python3 check_manager.py` to exercise the Minecraft status protocol and simulated backup and rollback flows.
 
 This project is independent of CurseForge, Mojang, and the ATM team.
+
+
+## Server statistics
+
+The authenticated dashboard shows unique players, total joins, and last join times
+from the last 24 hours of retained Minecraft journal entries. While Minecraft
+responds, the manager asks Spark for TPS/MSPT roughly every 15 minutes without
+starting a profiler. Set `statistics_sample_minutes` in settings to adjust the
+interval (1 to 60), or use 0 to disable scheduled samples. **Sample now** requests
+the same lightweight snapshot. **Run 2-minute Spark profile** is manual only;
+refresh the statistics page to see Spark links after the upload finishes.
+History depends on retained journal output, and diagnostics require server-side Spark.
