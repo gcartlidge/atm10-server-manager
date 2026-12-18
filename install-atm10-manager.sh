@@ -512,7 +512,7 @@ def check_result(state):
     return f'Update check passed. ATM10 {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
-MANAGER_VERSION = "1.0.4"
+MANAGER_VERSION = "1.0.5"
 MANAGER_REPO = 'gcartlidge/atm10-server-manager'
 MANAGER_CHECK_SECONDS = 15 * 60
 
@@ -898,7 +898,7 @@ def sample_interval(config):
 
 
 DIAG_COMMANDS = {'sample': 'spark tps', 'profile': 'spark profiler start --timeout 120'}
-LOGIN_RE = re.compile(r'\[minecraft/(?:PlayerList|MinecraftServer)\]: ([A-Za-z0-9_]{1,16}) joined the game\s*$')
+PLAYER_ACTIVITY_RE = re.compile(r'\[minecraft/(?:PlayerList|MinecraftServer)\]: ([A-Za-z0-9_]{1,16}) (joined|left) the game\s*$')
 PROFILE_RE = re.compile(r'https://spark\.lucko\.me/([A-Za-z0-9]{5,32})(?=\s|$)')
 TPS_RE = re.compile(r'\*?\s*(\d+(?:\.\d+)?)')
 ANSI_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|§[0-9a-fk-or]', re.I)
@@ -921,12 +921,15 @@ def parse_statistics(lines):
             continue
         stamp = float(stamp)
         message = ANSI_RE.sub('', message)
-        match = LOGIN_RE.search(message)
+        match = PLAYER_ACTIVITY_RE.search(message)
         if match:
             name = match[1]
-            record = logins.setdefault(name.lower(), [name, 0, stamp])
-            record[1] += 1
-            record[2] = stamp
+            record = logins.setdefault(name.lower(), [name, 0, None, None])
+            if match[2] == 'joined':
+                record[1] += 1
+                record[2] = stamp
+            else:
+                record[3] = stamp
         # Spark logs the final report URL without its usual lightning prefix.
         if (match := re.search(r'\[minecraft/MinecraftServer\]:\s+https://spark\.lucko\.me/([A-Za-z0-9]{5,32})\s*$', message)):
             profiles[match[1]] = stamp
@@ -952,7 +955,7 @@ def parse_statistics(lines):
 def statistics():
     result = subprocess.run(['journalctl', '--user', '-u', UNIT, '--since', '24 hours ago',
                              '--no-pager', '-o', 'short-unix', '--reverse', '-n', '10001',
-                             '--grep', r'joined the game|⚡|https://spark\.lucko\.me/'],
+                             '--grep', r'(joined|left) the game|⚡|https://spark\.lucko\.me/'],
                             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=8)
     if result.returncode == 1 and not result.stderr.strip() and result.stdout.strip() in ('', '-- No entries --'):
         return {}, [], {}, False
@@ -1237,8 +1240,8 @@ def dashboard(config, admin=False):
             except (OSError, subprocess.SubprocessError):
                 login, samples, reports = {}, [], {}
                 note = 'Minecraft journal unavailable; try again shortly.'
-            players = ''.join(f'<tr><td>{html.escape(name)}</td><td>{count}</td><td>{date(last)}</td></tr>'
-                              for name, count, last in sorted(login.values(), key=lambda r: -r[2]))
+            players = ''.join(f'<tr><td>{html.escape(name)}</td><td>{count}</td><td>{date(joined) if joined is not None else chr(8212)}</td><td>{date(left) if left is not None else chr(8212)}</td></tr>'
+                              for name, count, joined, left in sorted(login.values(), key=lambda r: -max(r[2] or 0, r[3] or 0)))
             timing = ''.join(f'<tr><td>{date(r["at"])}</td><td>{r["tps"]:g}</td><td>{r["median"]:g}</td><td>{r["p95"]:g}</td></tr>'
                              for r in reversed(samples))
             links = ''.join(f'<li><a href="https://spark.lucko.me/{key}" rel="noreferrer">Spark report — {date(stamp)}</a></li>'
@@ -1251,8 +1254,8 @@ def dashboard(config, admin=False):
 <a href="/statistics" class="stat-action"><span class="stat-icon" aria-hidden="true">&#8635;</span> Refresh statistics</a>
 </nav><h1>Server statistics</h1>
 <p>Last 24 hours · {html.escape(note)}</p>
-<h2>Player logins</h2><article><p><strong>{len(login)}</strong> unique players · <strong>{sum(r[1] for r in login.values())}</strong> joins</p>
-{f'<table><thead><tr><th>Player</th><th>Joins</th><th>Last seen joining</th></tr></thead><tbody>{players}</tbody></table>' if players else '<p>No joins found in the retained journal.</p>'}</article>
+<h2>Player activity</h2><article><p><strong>{sum(r[1] > 0 for r in login.values())}</strong> unique players joined · <strong>{sum(r[1] for r in login.values())}</strong> joins</p>
+{f'<table><thead><tr><th>Player</th><th>Joins</th><th>Last joined</th><th>Last left</th></tr></thead><tbody>{players}</tbody></table>' if players else '<p>No joins or departures found in the retained journal.</p>'}</article>
 <h2>Tick timings</h2><article><p>{cadence} Target: 20 TPS and 50 ms per tick or less.</p>
 <form class="stat-actions" method="post" action="/control"><input type="hidden" name="token" value="{token}">
 <button class="stat-action" name="action" value="sample"><span class="stat-icon" aria-hidden="true">&#8635;</span> Sample now</button>

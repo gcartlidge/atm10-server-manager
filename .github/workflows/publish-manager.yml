@@ -31,4 +31,4 @@ jobs:
           gh release create "manager-v$version" atm10-manager.py install-atm10-manager.sh \
             --target "$GITHUB_SHA" --title "Manager $version" --generate-notes
 
-# Trigger publishing for the Spark report URL fix in 1.0.4.
+# Trigger publishing for player departure times in 1.0.5.
