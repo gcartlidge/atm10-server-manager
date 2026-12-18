@@ -909,6 +909,22 @@ def statistics():
     return (*parse_statistics(result.stdout), len(result.stdout.splitlines()) >= 10001)
 
 
+STAT_BUTTON_STYLES = """
+<style>
+.stat-actions {display:flex; flex-wrap:wrap; gap:.65rem; align-items:center; margin:0 0 1rem}
+.stat-action {display:inline-flex; align-items:center; gap:.55rem; min-height:44px;
+ box-sizing:border-box; margin:0; padding:.55rem .9rem; border-radius:.65rem;
+ border:1px solid #64836b; background:#24372c; color:#edf8eb; font:600 .95rem system-ui;
+ text-decoration:none; cursor:pointer}
+.stat-action--primary {background:#ceefae; border-color:#ceefae; color:#101813}
+.stat-action:not(.stat-action--primary):hover {background:#304c39}
+.stat-action--primary:hover {background:#e2ffc8}
+.stat-action:focus-visible {outline:2px solid #e2ffc8; outline-offset:3px}
+.stat-icon {font-size:1.1em; line-height:1}
+</style>
+"""
+
+
 def dashboard(config, admin=False):
     token = secrets.token_urlsafe(32)
     dashboard_host = config.get('dashboard_host', '127.0.0.1')
@@ -1176,12 +1192,18 @@ def dashboard(config, admin=False):
                             for key, stamp in sorted(reports.items(), key=lambda r: -r[1]))
             body = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Server statistics</title>
 <style>body{{background:#101813;color:#e8f2e9;font:16px system-ui;margin:0}}main{{max-width:900px;margin:5vh auto;padding:0 20px}}a{{color:#ceefae}}h1{{font-size:clamp(2rem,7vw,3.5rem);margin:12px 0}}h2{{margin-top:32px}}article{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:16px;overflow:auto}}table{{border-collapse:collapse;width:100%;text-align:left;font-variant-numeric:tabular-nums}}th,td{{padding:8px;border-bottom:1px solid #314638}}button{{background:#ceefae;color:#101813;border:1px solid #64836b;border-radius:6px;padding:8px 12px;font:inherit;margin:4px 4px 4px 0;cursor:pointer}}small{{color:#a2b9a7}}</style>
-<main><nav><a href="/">Dashboard</a> · <a href="/statistics">Refresh statistics</a></nav><h1>Server statistics</h1>
+{STAT_BUTTON_STYLES}
+<main><nav class="stat-actions" aria-label="Statistics navigation">
+<a href="/" class="stat-action"><span class="stat-icon" aria-hidden="true">&#8592;</span> Dashboard</a>
+<a href="/statistics" class="stat-action"><span class="stat-icon" aria-hidden="true">&#8635;</span> Refresh statistics</a>
+</nav><h1>Server statistics</h1>
 <p>Last 24 hours · {html.escape(note)}</p>
 <h2>Player logins</h2><article><p><strong>{len(login)}</strong> unique players · <strong>{sum(r[1] for r in login.values())}</strong> joins</p>
 {f'<table><thead><tr><th>Player</th><th>Joins</th><th>Last seen joining</th></tr></thead><tbody>{players}</tbody></table>' if players else '<p>No joins found in the retained journal.</p>'}</article>
 <h2>Tick timings</h2><article><p>{cadence} Target: 20 TPS and 50 ms per tick or less.</p>
-<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="sample">Sample now</button><button name="action" value="profile">Run 2-minute Spark profile</button></form>
+<form class="stat-actions" method="post" action="/control"><input type="hidden" name="token" value="{token}">
+<button class="stat-action" name="action" value="sample"><span class="stat-icon" aria-hidden="true">&#8635;</span> Sample now</button>
+<button class="stat-action stat-action--primary" name="action" value="profile"><span class="stat-icon" aria-hidden="true">&#9654;</span> Run 2-minute Spark profile</button></form>
 <p role="status">{html.escape(message)}</p><small>Timed profiles run only on request and upload results to Spark.</small>
 {f'<table><thead><tr><th>Sample time</th><th>1-min TPS</th><th>Median ms</th><th>95th percentile ms</th></tr></thead><tbody>{timing}</tbody></table>' if timing else '<p>No timing samples found yet.</p>'}</article>
 <h2>Spark reports</h2><article>{f'<ul>{links}</ul>' if links else '<p>No Spark reports found in the last 24 hours.</p>'}</article></main></html>""".encode()
@@ -1387,7 +1409,8 @@ refreshConsole();
 <style>body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui}}main{{max-width:900px;margin:8vh auto;padding:0 20px}}h1{{font-size:clamp(36px,8vw,64px);margin:0 0 25px;letter-spacing:-.06em}}h2{{margin-top:32px}}section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}article,dl{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:18px}}small,dt{{color:#a2b9a7}}strong{{display:block;margin-top:8px;color:#ceefae;font-size:24px}}dl{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}dd{{margin:0;overflow-wrap:anywhere}}@media(max-width:540px){{dl{{grid-template-columns:1fr}}dd{{margin-bottom:8px}}}}</style>
 <style>form{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}}button,input:not([type=hidden]){{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #64836b}}button{{color:#101813;background:#ceefae;cursor:pointer}}input:not([type=hidden]){{background:#101813;color:#e8f2e9;flex:1;min-width:140px}}a{{color:#ceefae}}pre{{height:19rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#101813;padding:12px;border-radius:6px;margin-bottom:0}}</style>
 <style>textarea{{background:#101813;color:#e8f2e9;border:1px solid #64836b;border-radius:6px;font:inherit;padding:8px;flex:1;min-width:min(180px,100%)}}</style>
-<main><form method="post" action="/logout"><input type="hidden" name="token" value="{token}"><button>Sign out</button></form><h1>ATM10 server</h1><nav><a href="/statistics">Server statistics</a></nav><section>{metrics}</section>{notice}{listing}{controls}<h2>Maintenance</h2><dl>{rows}</dl>{manager_panel}</main></html>'''.encode()
+{STAT_BUTTON_STYLES}
+<main><form method="post" action="/logout"><input type="hidden" name="token" value="{token}"><button>Sign out</button></form><h1>ATM10 server</h1><nav class="stat-actions" aria-label="Dashboard navigation"><a href="/statistics" class="stat-action stat-action--primary">Server statistics <span class="stat-icon" aria-hidden="true">&#8594;</span></a></nav><section>{metrics}</section>{notice}{listing}{controls}<h2>Maintenance</h2><dl>{rows}</dl>{manager_panel}</main></html>'''.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
