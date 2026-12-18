@@ -60,3 +60,16 @@ interval (1 to 60), or use 0 to disable scheduled samples. **Sample now** reques
 the same lightweight snapshot. **Run 2-minute Spark profile** is manual only;
 refresh the statistics page to see Spark links after the upload finishes.
 History depends on retained journal output, and diagnostics require server-side Spark.
+
+
+## Manager releases
+
+The **Manager updates** panel checks published manager releases about every 15
+minutes. Automatic installation is off until enabled in the dashboard. The
+manager only accepts stable releases tagged `manager-vX.Y.Z` with a Python
+source asset named `atm10-manager.py`, an SHA-256 digest supplied by GitHub,
+and a matching `MANAGER_VERSION` in the source. Publish an asset from the
+tested commit; draft releases, prereleases and pushes alone do not deploy it.
+The server keeps `manager.py.previous`, restarts the two web services only, and
+restores the previous file if either service fails its immediate startup check.
+Unsuccessful versions are not automatically retried; use the dashboard to retry.

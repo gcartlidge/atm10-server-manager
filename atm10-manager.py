@@ -464,6 +464,93 @@ def check_result(state):
     return f'Update check passed. ATM10 {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
+MANAGER_VERSION = "1.0.0"
+MANAGER_REPO = 'gcartlidge/atm10-server-manager'
+MANAGER_CHECK_SECONDS = 15 * 60
+
+
+def manager_release(releases):
+    candidates = []
+    for release in releases:
+        tag = release.get('tag_name', '')
+        match = re.fullmatch(r'manager-v(\d+\.\d+\.\d+)', tag)
+        if not match or release.get('draft') or release.get('prerelease'):
+            continue
+        for asset in release.get('assets', []):
+            digest = asset.get('digest') or ''
+            expected = f'https://github.com/{MANAGER_REPO}/releases/download/{tag}/atm10-manager.py'
+            if (asset.get('name') == 'atm10-manager.py' and asset.get('browser_download_url') == expected
+                    and re.fullmatch(r'sha256:[a-f0-9]{64}', digest)):
+                candidates.append((match[1], expected, digest[7:]))
+    return max(candidates, key=lambda r: version(r[0]), default=None)
+
+
+def manager_download(url, limit):
+    request = Request(url, headers={'User-Agent': 'ATM10-Server-Manager'})
+    with urlopen(request, timeout=10) as response:
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('Manager download exceeds its size limit.')
+    return data
+
+
+def install_manager_release(target, url, digest):
+    data = manager_download(url, 2 * 1024**2)
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError('Manager release checksum did not match.')
+    if not re.search(rb'^MANAGER_VERSION = "' + re.escape(target.encode()) + rb'"$', data, re.M):
+        raise ValueError('Manager source version does not match the release tag.')
+    compile(data, 'manager.py', 'exec')
+    installed = BASE / 'manager.py'
+    prior = installed.read_bytes()
+    previous = BASE / 'manager.py.previous'
+    services = ('atm10-dashboard.service', 'atm10-admin.service')
+    write_listing_file(previous, prior)
+    write_listing_file(installed, data)
+    try:
+        systemctl('restart', *services)
+        time.sleep(1)
+        states = systemctl('is-active', *services, check=False).stdout.splitlines()
+        if states != ['active', 'active']:
+            raise RuntimeError('Dashboard services did not both start.')
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        write_listing_file(installed, prior)
+        systemctl('restart', *services, check=False)
+        raise
+
+
+def check_manager_release(state):
+    requested = state.get('manager_install_requested', False)
+    if not requested and time.time() - state.get('manager_checked', 0) < MANAGER_CHECK_SECONDS:
+        return
+    save(state, manager_checked=time.time(), manager_install_requested=False)
+    try:
+        newest = manager_release(json.loads(manager_download(
+            f'https://api.github.com/repos/{MANAGER_REPO}/releases?per_page=30', 1024**2)))
+        if not newest or version(newest[0]) <= version(MANAGER_VERSION):
+            save(state, manager_latest=None, manager_update_activity='No newer published manager release found.')
+            return
+        target, url, digest = newest
+        save(state, manager_latest=target)
+        if state.get('manager_failed_release') == target and not requested:
+            return
+        if not (requested or state.get('manager_auto_update', False)):
+            save(state, manager_update_activity=f'Manager {target} is available.')
+            return
+        try:
+            install_manager_release(target, url, digest)
+        except (OSError, ValueError, SyntaxError, RuntimeError, subprocess.SubprocessError):
+            save(state, manager_failed_release=target,
+                 manager_update_activity=f'Manager {target} update failed. Check the service journal before retrying.')
+            raise
+        save(state, manager_failed_release=None, manager_latest=None,
+             manager_update_activity=f'Installed manager {target}.')
+    except (OSError, ValueError, SyntaxError, RuntimeError, subprocess.SubprocessError) as error:
+        if not state.get('manager_failed_release'):
+            save(state, manager_update_activity='Manager release check failed; will retry.')
+        print(f'Manager update: {error}', file=sys.stderr)
+
+
 def tick(config, check_only=False):
     with (BASE / 'manager.lock').open('a') as lock:
         try:
@@ -508,6 +595,7 @@ def tick(config, check_only=False):
                     pass
             if responding and not state.get('seen_healthy'):
                 save(state, seen_healthy=True)
+        check_manager_release(state)
         keyfile = BASE / 'curseforge.key'
         manual = state.get('upgrade_requested', False)
         automatic = config.get('auto_update', False)
@@ -706,6 +794,12 @@ def control(action, command):
         if action == 'stop' or (action == 'command' and command.strip().removeprefix('/').lower() in {'stop', 'minecraft:stop'}):
             stop()
             return 'Minecraft stopped.'
+        if action == 'manager-settings':
+            save(state, manager_auto_update=command == 'on', manager_checked=0)
+            return 'Manager update setting saved.'
+        if action == 'manager-install':
+            save(state, manager_install_requested=True)
+            return 'Manager update requested. The next health check will verify and install the latest release.'
         if action in DIAG_COMMANDS:
             diagnostic_command(action, 150 if action == 'profile' else 15)
             if action == 'profile':
@@ -1249,11 +1343,19 @@ async function refreshConsole() {{
 }}
 refreshConsole();
 </script>'''
+            checked = ' checked' if state.get('manager_auto_update') else ''
+            manager_activity = html.escape(state.get('manager_update_activity', 'Waiting for first release check.'))
+            install_button = '<button name="action" value="manager-install">Install available release</button>' if state.get('manager_latest') else ''
+            manager_panel = f"""<h2>Manager updates</h2><article>
+<small>Installed manager {MANAGER_VERSION}. This does not update the Minecraft pack.</small>
+<p>{manager_activity}</p><form method="post" action="/control"><input type="hidden" name="token" value="{token}">
+<label><input type="checkbox" name="command"{checked}> Automatically install published manager releases</label>
+<button name="action" value="manager-settings">Save</button>{install_button}</form></article>"""
             body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{refresh}<title>ATM10 server</title>
 <style>body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui}}main{{max-width:900px;margin:8vh auto;padding:0 20px}}h1{{font-size:clamp(36px,8vw,64px);margin:0 0 25px;letter-spacing:-.06em}}h2{{margin-top:32px}}section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}article,dl{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:18px}}small,dt{{color:#a2b9a7}}strong{{display:block;margin-top:8px;color:#ceefae;font-size:24px}}dl{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}dd{{margin:0;overflow-wrap:anywhere}}@media(max-width:540px){{dl{{grid-template-columns:1fr}}dd{{margin-bottom:8px}}}}</style>
 <style>form{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}}button,input:not([type=hidden]){{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #64836b}}button{{color:#101813;background:#ceefae;cursor:pointer}}input:not([type=hidden]){{background:#101813;color:#e8f2e9;flex:1;min-width:140px}}a{{color:#ceefae}}pre{{height:19rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#101813;padding:12px;border-radius:6px;margin-bottom:0}}</style>
 <style>textarea{{background:#101813;color:#e8f2e9;border:1px solid #64836b;border-radius:6px;font:inherit;padding:8px;flex:1;min-width:min(180px,100%)}}</style>
-<main><form method="post" action="/logout"><input type="hidden" name="token" value="{token}"><button>Sign out</button></form><h1>ATM10 server</h1><nav><a href="/statistics">Server statistics</a></nav><section>{metrics}</section>{notice}{listing}{controls}<h2>Maintenance</h2><dl>{rows}</dl></main></html>'''.encode()
+<main><form method="post" action="/logout"><input type="hidden" name="token" value="{token}"><button>Sign out</button></form><h1>ATM10 server</h1><nav><a href="/statistics">Server statistics</a></nav><section>{metrics}</section>{notice}{listing}{controls}<h2>Maintenance</h2><dl>{rows}</dl>{manager_panel}</main></html>'''.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')

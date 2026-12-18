@@ -45,6 +45,41 @@ assert reports == {'abc1234': stamp+121}
 assert manager.sample_interval({}) == 15
 assert manager.sample_interval({'statistics_sample_minutes': 0}) == 0
 
+candidate = b'MANAGER_VERSION = "1.1.0"\n'
+digest = manager.hashlib.sha256(candidate).hexdigest()
+url = f'https://github.com/{manager.MANAGER_REPO}/releases/download/manager-v1.1.0/atm10-manager.py'
+release = {'tag_name': 'manager-v1.1.0', 'assets': [
+    {'name': 'atm10-manager.py', 'browser_download_url': url, 'digest': 'sha256:' + digest}]}
+assert manager.manager_release([release]) == ('1.1.0', url, digest)
+assert manager.manager_release([dict(release, prerelease=True)]) is None
+assert manager.manager_release([dict(release, tag_name='v1.1.0')]) is None
+with TemporaryDirectory() as temp:
+    base = Path(temp)
+    installed = base / 'manager.py'
+    installed.write_bytes(b'prior')
+    active_services = manager.subprocess.CompletedProcess([], 0, 'active\nactive\n', '')
+    with patch.object(manager, 'BASE', base), patch.object(manager, 'manager_download', return_value=candidate), \
+         patch.object(manager.time, 'sleep'), patch.object(manager, 'systemctl', return_value=active_services) as service:
+        try:
+            manager.install_manager_release('1.1.0', url, '0'*64)
+        except ValueError:
+            assert installed.read_bytes() == b'prior'
+        else:
+            raise AssertionError('Invalid release checksum accepted')
+        service.assert_not_called()
+        manager.install_manager_release('1.1.0', url, digest)
+        assert installed.read_bytes() == candidate
+        assert (base / 'manager.py.previous').read_bytes() == b'prior'
+        assert all('atm10.service' not in call.args for call in service.call_args_list)
+        installed.write_bytes(b'prior')
+        service.return_value = manager.subprocess.CompletedProcess([], 1, 'active\nfailed\n', '')
+        try:
+            manager.install_manager_release('1.1.0', url, digest)
+        except RuntimeError:
+            assert installed.read_bytes() == b'prior'
+        else:
+            raise AssertionError('Unhealthy dashboard did not trigger rollback')
+
 changelog = '## 📦 [8.10] - 🗓️ 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
 page = b'<a href="/minecraft/modpacks/all-the-mods-10/files/123"><span>ServerFiles-8.10.zip</span></a>'
 with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(page)]):
