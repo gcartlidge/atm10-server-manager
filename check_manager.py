@@ -57,28 +57,46 @@ with TemporaryDirectory() as temp:
     base = Path(temp)
     installed = base / 'manager.py'
     installed.write_bytes(b'prior')
-    active_services = manager.subprocess.CompletedProcess([], 0, 'active\nactive\n', '')
-    with patch.object(manager, 'BASE', base), patch.object(manager, 'manager_download', return_value=candidate), \
-         patch.object(manager.time, 'sleep'), patch.object(manager, 'systemctl', return_value=active_services) as service:
+    config_file = base / 'settings.json'
+    config_file.write_text('{}')
+    settings_file = config_file.read_bytes()
+    services = ('atm10-dashboard.service', 'atm10-admin.service')
+    with patch.object(manager, 'BASE', base), patch.object(manager, 'CONFIG', config_file), \
+         patch.object(manager, 'manager_download', return_value=candidate), \
+         patch.object(manager, 'restart_manager_dashboards', side_effect=[False, True, False, False]) as attempt, \
+         patch.object(manager, 'systemctl') as rollback:
         try:
             manager.install_manager_release('1.1.0', url, '0'*64)
         except ValueError:
             assert installed.read_bytes() == b'prior'
         else:
             raise AssertionError('Invalid release checksum accepted')
-        service.assert_not_called()
+        attempt.assert_not_called()
         manager.install_manager_release('1.1.0', url, digest)
+        assert attempt.call_count == 2
         assert installed.read_bytes() == candidate
         assert (base / 'manager.py.previous').read_bytes() == b'prior'
-        assert all('atm10.service' not in call.args for call in service.call_args_list)
+        rollback.assert_not_called()
         installed.write_bytes(b'prior')
-        service.return_value = manager.subprocess.CompletedProcess([], 1, 'active\nfailed\n', '')
         try:
             manager.install_manager_release('1.1.0', url, digest)
         except RuntimeError:
+            assert attempt.call_count == 4
             assert installed.read_bytes() == b'prior'
+            assert config_file.read_bytes() == settings_file
+            rollback.assert_called_once_with('restart', *services, check=False, timeout=30)
         else:
             raise AssertionError('Unhealthy dashboard did not trigger rollback')
+
+
+with patch.object(manager, 'systemctl') as restart, \
+     patch.object(manager, 'dashboard_ready', side_effect=[False, True, True]) as ready, \
+     patch.object(manager.time, 'sleep'), patch.object(manager.time, 'monotonic', side_effect=range(30, 40)):
+    assert manager.restart_manager_dashboards(services, '0.0.0.0')
+    restart.assert_called_once_with('restart', *services, timeout=30)
+    assert [call.args[:2] for call in ready.call_args_list] == [
+        ('0.0.0.0', 8765), ('0.0.0.0', 8765), ('127.0.0.1', 8766)]
+
 
 changelog = '## 📦 [8.10] - 🗓️ 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
 page = b'<a href="/minecraft/modpacks/all-the-mods-10/files/123"><span>ServerFiles-8.10.zip</span></a>'

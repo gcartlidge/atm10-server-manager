@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import CookieError, SimpleCookie
 from html.parser import HTMLParser
@@ -67,9 +68,9 @@ def sync_dir(path):
         os.close(fd)
 
 
-def systemctl(*args, check=True):
+def systemctl(*args, check=True, timeout=390):
     return subprocess.run(['systemctl', '--user', *args], check=check,
-                          capture_output=True, text=True, timeout=390)
+                          capture_output=True, text=True, timeout=timeout)
 
 
 def active():
@@ -464,7 +465,7 @@ def check_result(state):
     return f'Update check passed. ATM10 {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
-MANAGER_VERSION = "1.0.0"
+MANAGER_VERSION = "1.0.1"
 MANAGER_REPO = 'gcartlidge/atm10-server-manager'
 MANAGER_CHECK_SECONDS = 15 * 60
 
@@ -494,6 +495,36 @@ def manager_download(url, limit):
     return data
 
 
+def dashboard_ready(host, port, timeout):
+    address = '127.0.0.1' if host == '0.0.0.0' else host
+    conn = HTTPConnection(address, port, timeout=timeout)
+    try:
+        conn.request('GET', '/', headers={'Host': f'{host}:{port}'})
+        response = conn.getresponse()
+        return response.status == 200 and b'ATM10 sign in' in response.read(8192)
+    except (OSError, HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def restart_manager_dashboards(services, host):
+    deadline = time.monotonic() + 30
+    try:
+        systemctl('restart', *services, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    while time.monotonic() < deadline:
+        for address, port in ((host, 8765), ('127.0.0.1', 8766)):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not dashboard_ready(address, port, min(1, remaining)):
+                break
+        else:
+            return True
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    return False
+
+
 def install_manager_release(target, url, digest):
     data = manager_download(url, 2 * 1024**2)
     if hashlib.sha256(data).hexdigest() != digest:
@@ -505,17 +536,18 @@ def install_manager_release(target, url, digest):
     prior = installed.read_bytes()
     previous = BASE / 'manager.py.previous'
     services = ('atm10-dashboard.service', 'atm10-admin.service')
+    host = read(CONFIG).get('dashboard_host', '127.0.0.1')
     write_listing_file(previous, prior)
     write_listing_file(installed, data)
     try:
-        systemctl('restart', *services)
-        time.sleep(1)
-        states = systemctl('is-active', *services, check=False).stdout.splitlines()
-        if states != ['active', 'active']:
-            raise RuntimeError('Dashboard services did not both start.')
+        for _ in range(2):
+            if restart_manager_dashboards(services, host):
+                break
+        else:
+            raise RuntimeError('Both dashboard startup attempts failed.')
     except (OSError, RuntimeError, subprocess.SubprocessError):
         write_listing_file(installed, prior)
-        systemctl('restart', *services, check=False)
+        systemctl('restart', *services, check=False, timeout=30)
         raise
 
 

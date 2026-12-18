@@ -71,5 +71,6 @@ source asset named `atm10-manager.py`, an SHA-256 digest supplied by GitHub,
 and a matching `MANAGER_VERSION` in the source. Publish an asset from the
 tested commit; draft releases, prereleases and pushes alone do not deploy it.
 The server keeps `manager.py.previous`, restarts the two web services only, and
-restores the previous file if either service fails its immediate startup check.
+gives both dashboards up to 30 seconds per attempt to answer HTTP. It retries
+once, then restores only the previous manager source if both attempts fail.
 Unsuccessful versions are not automatically retried; use the dashboard to retry.
