@@ -1,0 +1,32 @@
+name: Publish manager release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-manager.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test and rebuild installer
+        run: |
+          python3 check_manager.py
+          python3 build_installer.py
+          git diff --exit-code -- install-atm10-manager.sh
+      - name: Publish tested source and installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^MANAGER_VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' atm10-manager.py)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release create "manager-v$version" atm10-manager.py install-atm10-manager.sh \
+            --target "$GITHUB_SHA" --title "Manager $version" --generate-notes
