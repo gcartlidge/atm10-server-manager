@@ -512,7 +512,7 @@ def check_result(state):
     return f'Update check passed. ATM10 {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
-MANAGER_VERSION = "1.0.2"
+MANAGER_VERSION = "1.0.3"
 MANAGER_REPO = 'gcartlidge/atm10-server-manager'
 MANAGER_CHECK_SECONDS = 15 * 60
 
@@ -947,13 +947,15 @@ def parse_statistics(lines):
 
 def statistics():
     result = subprocess.run(['journalctl', '--user', '-u', UNIT, '--since', '24 hours ago',
-                             '--no-pager', '-o', 'short-unix', '-n', '10001',
+                             '--no-pager', '-o', 'short-unix', '--reverse', '-n', '10001',
                              '--grep', r'joined the game|⚡'],
                             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=8)
     if result.returncode == 1 and not result.stderr.strip() and result.stdout.strip() in ('', '-- No entries --'):
         return {}, [], {}, False
     result.check_returncode()
-    return (*parse_statistics(result.stdout), len(result.stdout.splitlines()) >= 10001)
+    lines = result.stdout.splitlines()
+    # Parse oldest first, preserving the order of entries with identical timestamps.
+    return (*parse_statistics('\n'.join(reversed(lines))), len(lines) >= 10001)
 
 
 STAT_BUTTON_STYLES = """
