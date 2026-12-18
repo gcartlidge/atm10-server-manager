@@ -37,11 +37,12 @@ entries = [
     stat_line(stamp+2, spark+'Tick durations (min/med/95%ile/max ms) from last 10s, 1m:'),
     stat_line(stamp+2, spark+'79.9/115.6/189.1/255.1; 79.9/126.0/183.8/296.6'),
     stat_line(stamp+121, spark+'https://spark.lucko.me/abc1234'),
+    stat_line(stamp+122, '[ForkJoinPool.commonPool-worker-211/INFO] [minecraft/MinecraftServer]: https://spark.lucko.me/ZrNRAK4CiN'),
 ]
 logins, samples, reports = manager.parse_statistics('\n'.join(entries))
 assert logins == {'george': ['George', 2, stamp+1]}
 assert samples == [{'at': stamp+2, 'tps': 9.4, 'median': 126.0, 'p95': 183.8}]
-assert reports == {'abc1234': stamp+121}
+assert reports == {'abc1234': stamp+121, 'ZrNRAK4CiN': stamp+122}
 with patch.object(manager.subprocess, 'run', return_value=manager.subprocess.CompletedProcess(
         [], 0, '\n'.join(reversed(entries)), '')) as journal:
     assert manager.statistics() == (logins, samples, reports, False)

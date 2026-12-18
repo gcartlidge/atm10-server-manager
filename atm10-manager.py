@@ -465,7 +465,7 @@ def check_result(state):
     return f'Update check passed. ATM10 {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
-MANAGER_VERSION = "1.0.3"
+MANAGER_VERSION = "1.0.4"
 MANAGER_REPO = 'gcartlidge/atm10-server-manager'
 MANAGER_CHECK_SECONDS = 15 * 60
 
@@ -880,6 +880,10 @@ def parse_statistics(lines):
             record = logins.setdefault(name.lower(), [name, 0, stamp])
             record[1] += 1
             record[2] = stamp
+        # Spark logs the final report URL without its usual lightning prefix.
+        if (match := re.search(r'\[minecraft/MinecraftServer\]:\s+https://spark\.lucko\.me/([A-Za-z0-9]{5,32})\s*$', message)):
+            profiles[match[1]] = stamp
+            continue
         if '[⚡]' not in message:
             continue
         msg = message.split('[⚡]', 1)[1].strip()
@@ -901,7 +905,7 @@ def parse_statistics(lines):
 def statistics():
     result = subprocess.run(['journalctl', '--user', '-u', UNIT, '--since', '24 hours ago',
                              '--no-pager', '-o', 'short-unix', '--reverse', '-n', '10001',
-                             '--grep', r'joined the game|⚡'],
+                             '--grep', r'joined the game|⚡|https://spark\.lucko\.me/'],
                             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=8)
     if result.returncode == 1 and not result.stderr.strip() and result.stdout.strip() in ('', '-- No entries --'):
         return {}, [], {}, False
