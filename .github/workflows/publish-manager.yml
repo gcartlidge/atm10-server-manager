@@ -32,3 +32,5 @@ jobs:
             --target "$GITHUB_SHA" --title "Manager $version" --generate-notes
 
 # Trigger publishing for upload cleanup in 1.0.7.
+
+# Trigger publishing for the online player roster in 1.0.8.

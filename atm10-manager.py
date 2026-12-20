@@ -522,7 +522,7 @@ def check_result(state):
     return f'Update check passed. ATM10 {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
-MANAGER_VERSION = "1.0.7"
+MANAGER_VERSION = "1.0.8"
 MANAGER_REPO = 'gcartlidge/atm10-server-manager'
 MANAGER_CHECK_SECONDS = 15 * 60
 
@@ -828,6 +828,32 @@ def save_icon(value, path=None):
     raise ValueError('The PNG is incomplete or corrupt.')
 
 
+PLAYER_LIST_REPLY = re.compile(
+    r'\[minecraft/(?:MinecraftServer|ListPlayersCommand)\]: There are (\d+) of a max of \d+ players online:\s*(.*?)\s*$')
+
+
+def online_roster():
+    since = time.time()
+    console('list')
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        result = subprocess.run(
+            ['journalctl', '--user', '-u', UNIT, '--since', f'@{int(since)}',
+             '--no-pager', '-o', 'short-unix', '--grep', r'\[minecraft/(MinecraftServer|ListPlayersCommand)\]: There are '],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=2)
+        for line in reversed(result.stdout.splitlines()):
+            stamp, _, message = line.partition(' ')
+            match = PLAYER_LIST_REPLY.search(ANSI_RE.sub('', message))
+            if not match or not re.fullmatch(r'\d+(?:\.\d+)?', stamp) or float(stamp) < since:
+                continue
+            count = int(match[1])
+            names = [name.strip() for name in match[2].split(',')] if match[2] else []
+            if len(names) == count and all(re.fullmatch(r'[A-Za-z0-9_]{1,16}', name) for name in names):
+                return ', '.join(names) if names else 'No players online.'
+        time.sleep(.25)
+    raise ValueError('No player list received. Close and reopen to retry.')
+
+
 def control(action, command):
     with (BASE / 'manager.lock').open('a') as lock:
         try:
@@ -893,6 +919,8 @@ def control(action, command):
         if action == 'manager-install':
             save(state, manager_install_requested=True)
             return 'Manager update requested. The next health check will verify and install the latest release.'
+        if action == 'online-roster':
+            return online_roster()
         if action in DIAG_COMMANDS:
             diagnostic_command(action, 150 if action == 'profile' else 15)
             if action == 'profile':
@@ -1331,8 +1359,11 @@ def dashboard(config, admin=False):
                      'Installed ATM10': state.get('version') or 'Unconfirmed',
                      'Latest release': state.get('latest') or 'Unchecked',
                      'Service restarts': restarts or '0', 'Disk free': f'{disk.free / GIB:.1f} GiB'}
-            metrics = ''.join(f'<article><small>{html.escape(label)}</small><strong>{html.escape(str(value))}</strong></article>'
-                              for label, value in cards.items())
+            metrics = ''.join(
+                f'<article><small>{html.escape(label)}</small><strong>{html.escape(str(value))}</strong>'
+                + (f'<details class="online-roster" data-token="{token}"><summary><span class="roster-icon" aria-hidden="true"></span> Who’s online</summary><p role="status"></p></details>'
+                   if label == 'Players online' else '') + '</article>'
+                for label, value in cards.items())
             details = {'Update activity': check_result(state),
                        'Last update check': state.get('checked') or 'Pending',
                        'Automatic updates': 'Enabled' if config.get('auto_update', False) else 'Off',
@@ -1397,6 +1428,26 @@ def dashboard(config, admin=False):
 <h2>Live console</h2><article><small id="console-status" role="status">Connecting to the Minecraft journal…</small><pre id="console-output" tabindex="0" aria-label="Recent Minecraft output"></pre></article>
 <script nonce="{nonce}">
 const output = document.getElementById('console-output');
+const roster = document.querySelector('.online-roster');
+if (roster) {{
+    let loading = false;
+    roster.addEventListener('toggle', async () => {{
+        if (!roster.open || loading) return;
+        loading = true;
+        const output = roster.querySelector('[role=status]');
+        output.textContent = 'Checking…';
+        try {{
+            const response = await fetch('/control', {{method: 'POST', headers: {{Accept: 'application/json'}},
+                body: new URLSearchParams({{token: roster.dataset.token, action: 'online-roster'}})}});
+            if (!response.ok) throw new Error();
+            output.textContent = (await response.json()).message;
+        }} catch {{
+            output.textContent = 'Could not load players. Close and reopen to retry.';
+        }} finally {{
+            loading = false;
+        }}
+    }});
+}}
 const packForm = document.getElementById('pack-upload');
 if (packForm) packForm.addEventListener('submit', async event => {{
     event.preventDefault();
@@ -1512,6 +1563,7 @@ refreshConsole();
 <button name="action" value="manager-settings">Save</button>{install_button}</form></article>"""
             body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{refresh}<title>ATM10 server</title>
 <style>body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui}}main{{max-width:900px;margin:8vh auto;padding:0 20px}}h1{{font-size:clamp(36px,8vw,64px);margin:0 0 25px;letter-spacing:-.06em}}h2{{margin-top:32px}}section{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}article,dl{{background:#1a261e;border:1px solid #314638;border-radius:12px;padding:18px}}small,dt{{color:#a2b9a7}}strong{{display:block;margin-top:8px;color:#ceefae;font-size:24px}}dl{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}dd{{margin:0;overflow-wrap:anywhere}}@media(max-width:540px){{dl{{grid-template-columns:1fr}}dd{{margin-bottom:8px}}}}</style>
+<style>.online-roster summary{{cursor:pointer;list-style:none;color:#ceefae;margin-top:.5rem;min-height:44px;display:flex;align-items:center;gap:.45rem}}.online-roster summary::-webkit-details-marker{{display:none}}.online-roster summary:focus-visible{{outline:2px solid #ceefae;outline-offset:3px}}.roster-icon::before{{content:"+";display:inline-grid;place-items:center;width:1.55rem;height:1.55rem;border:1px solid #64836b;border-radius:.4rem}}.online-roster[open] .roster-icon::before{{content:"−"}}.online-roster p{{overflow-wrap:anywhere;margin:0}}</style>
 <style>form{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}}button,input:not([type=hidden]){{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #64836b}}button{{color:#101813;background:#ceefae;cursor:pointer}}input:not([type=hidden]){{background:#101813;color:#e8f2e9;flex:1;min-width:140px}}a{{color:#ceefae}}pre{{height:19rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#101813;padding:12px;border-radius:6px;margin-bottom:0}}</style>
 <style>textarea{{background:#101813;color:#e8f2e9;border:1px solid #64836b;border-radius:6px;font:inherit;padding:8px;flex:1;min-width:min(180px,100%)}}</style>
 {STAT_BUTTON_STYLES}

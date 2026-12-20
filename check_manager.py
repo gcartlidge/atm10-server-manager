@@ -140,6 +140,12 @@ with TemporaryDirectory() as temp, patch.object(manager, 'BASE', Path(temp)):
     assert not symlink.exists() or symlink.is_symlink()
 
 
+with patch.object(manager, 'console') as send, patch.object(manager.time, 'time', return_value=1797348060), \
+     patch.object(manager.subprocess, 'run', return_value=manager.subprocess.CompletedProcess(
+         [], 0, '1797348060.500000 host java: [minecraft/MinecraftServer]: There are 2 of a max of 20 players online: George, Sam_2', '')):
+    assert manager.online_roster() == 'George, Sam_2'
+    send.assert_called_once_with('list')
+
 changelog = '## 📦 [8.10] - 🗓️ 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
 page = b'<a href="/minecraft/modpacks/all-the-mods-10/files/123"><span>ServerFiles-8.10.zip</span></a>'
 with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(page)]):
