@@ -49,6 +49,14 @@ with patch.object(manager.subprocess, 'run', return_value=manager.subprocess.Com
         [], 0, '\n'.join(reversed(entries)), '')) as journal:
     assert manager.statistics() == (logins, samples, reports, False)
     assert '--reverse' in journal.call_args.args[0]
+assert manager.merge_player_activity(logins, {}) == {
+    'george': ['George', 0, stamp+1, stamp+123], 'sam': ['Sam', 0, None, stamp+124]}
+assert manager.merge_player_activity(logins, {'george': ['George', 1, stamp+125, None]})['george'] == [
+    'George', 1, stamp+125, stamp+123]
+with patch.object(manager.subprocess, 'run', return_value=manager.subprocess.CompletedProcess(
+        [], 0, '\n'.join(reversed(entries)), '')), patch.object(manager, 'save') as persist:
+    manager.remember_player_activity({})
+    assert persist.call_args.kwargs['player_activity']['george'] == ['George', 0, stamp+1, stamp+123]
 assert manager.sample_interval({}) == 15
 assert manager.sample_interval({'statistics_sample_minutes': 0}) == 0
 

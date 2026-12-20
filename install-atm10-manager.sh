@@ -512,7 +512,7 @@ def check_result(state):
     return f'Update check passed. ATM10 {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
-MANAGER_VERSION = "1.0.5"
+MANAGER_VERSION = "1.0.6"
 MANAGER_REPO = 'gcartlidge/atm10-server-manager'
 MANAGER_CHECK_SECONDS = 15 * 60
 
@@ -674,6 +674,7 @@ def tick(config, check_only=False):
                     pass
             if responding and not state.get('seen_healthy'):
                 save(state, seen_healthy=True)
+        remember_player_activity(state)
         check_manager_release(state)
         keyfile = BASE / 'curseforge.key'
         manual = state.get('upgrade_requested', False)
@@ -965,6 +966,40 @@ def statistics():
     return (*parse_statistics('\n'.join(reversed(lines))), len(lines) >= 10001)
 
 
+TIMING_SAMPLE_LIMIT = 20
+
+
+def merge_player_activity(saved, recent):
+    merged = {key: [name, 0, joined, left]
+              for key, (name, _, joined, left) in saved.items()}
+    for key, (name, count, joined, left) in recent.items():
+        old = merged.get(key, [name, 0, None, None])
+        merged[key] = [name, count, max(old[2] or 0, joined or 0) or None,
+                       max(old[3] or 0, left or 0) or None]
+    return merged
+
+
+def remember_player_activity(state):
+    saved = state.get('player_activity', {})
+    args = ['journalctl', '--user', '-u', UNIT, '--no-pager', '-o', 'short-unix',
+            '--reverse', '-n', '10000', '--grep', r'(joined|left) the game']
+    if 'player_activity' in state:
+        args += ['--since', '24 hours ago']
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, encoding='utf-8',
+                                errors='replace', timeout=5)
+        if result.returncode:
+            return
+    except (OSError, subprocess.SubprocessError):
+        return
+    recent, _, _ = parse_statistics('\n'.join(reversed(result.stdout.splitlines())))
+    history = merge_player_activity(saved, recent)
+    for record in history.values():
+        record[1] = 0
+    if history != saved:
+        save(state, player_activity=history)
+
+
 STAT_BUTTON_STYLES = """
 <style>
 .stat-actions {display:flex; flex-wrap:wrap; gap:.65rem; align-items:center; margin:0 0 1rem}
@@ -1240,10 +1275,11 @@ def dashboard(config, admin=False):
             except (OSError, subprocess.SubprocessError):
                 login, samples, reports = {}, [], {}
                 note = 'Minecraft journal unavailable; try again shortly.'
+            login = merge_player_activity(read(STATE).get('player_activity', {}), login)
             players = ''.join(f'<tr><td>{html.escape(name)}</td><td>{count}</td><td>{date(joined) if joined is not None else chr(8212)}</td><td>{date(left) if left is not None else chr(8212)}</td></tr>'
                               for name, count, joined, left in sorted(login.values(), key=lambda r: -max(r[2] or 0, r[3] or 0)))
             timing = ''.join(f'<tr><td>{date(r["at"])}</td><td>{r["tps"]:g}</td><td>{r["median"]:g}</td><td>{r["p95"]:g}</td></tr>'
-                             for r in reversed(samples))
+                             for r in reversed(samples[-TIMING_SAMPLE_LIMIT:]))
             links = ''.join(f'<li><a href="https://spark.lucko.me/{key}" rel="noreferrer">Spark report — {date(stamp)}</a></li>'
                             for key, stamp in sorted(reports.items(), key=lambda r: -r[1]))
             body = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Server statistics</title>
@@ -1253,10 +1289,10 @@ def dashboard(config, admin=False):
 <a href="/" class="stat-action"><span class="stat-icon" aria-hidden="true">&#8592;</span> Dashboard</a>
 <a href="/statistics" class="stat-action"><span class="stat-icon" aria-hidden="true">&#8635;</span> Refresh statistics</a>
 </nav><h1>Server statistics</h1>
-<p>Last 24 hours · {html.escape(note)}</p>
-<h2>Player activity</h2><article><p><strong>{sum(r[1] > 0 for r in login.values())}</strong> unique players joined · <strong>{sum(r[1] for r in login.values())}</strong> joins</p>
-{f'<table><thead><tr><th>Player</th><th>Joins</th><th>Last joined</th><th>Last left</th></tr></thead><tbody>{players}</tbody></table>' if players else '<p>No joins or departures found in the retained journal.</p>'}</article>
-<h2>Tick timings</h2><article><p>{cadence} Target: 20 TPS and 50 ms per tick or less.</p>
+<p>Recent journal: · {html.escape(note)}</p>
+<h2>Player activity</h2><article><p><strong>{sum(r[1] > 0 for r in login.values())}</strong> unique players joined in the last 24 hours · <strong>{sum(r[1] for r in login.values())}</strong> joins</p>
+{f'<table><thead><tr><th>Player</th><th>Joins (24h)</th><th>Last joined</th><th>Last left</th></tr></thead><tbody>{players}</tbody></table>' if players else '<p>No player activity recorded yet.</p>'}</article>
+<h2>Tick timings</h2><article><p>{cadence} Showing the latest {TIMING_SAMPLE_LIMIT} samples from the last 24 hours. Target: 20 TPS and 50 ms per tick or less.</p>
 <form class="stat-actions" method="post" action="/control"><input type="hidden" name="token" value="{token}">
 <button class="stat-action" name="action" value="sample"><span class="stat-icon" aria-hidden="true">&#8635;</span> Sample now</button>
 <button class="stat-action stat-action--primary" name="action" value="profile"><span class="stat-icon" aria-hidden="true">&#9654;</span> Run 2-minute Spark profile</button></form>
