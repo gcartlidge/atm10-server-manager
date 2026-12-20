@@ -434,6 +434,62 @@ def discard_release(stage):
         shutil.rmtree(folder)
 
 
+INCOMING_ARCHIVE = re.compile(r'ServerFiles-(\d+(?:\.\d+)+)\.zip')
+INCOMING_PARTIAL = re.compile(r'ServerFiles-\d+(?:\.\d+)+\.[A-Za-z0-9_-]{32}\.part')
+UPLOAD_EXPIRY = 7 * 86400
+
+
+def cleanup_uploads(state, now=None):
+    """Prune manager-owned names only; caller holds manager.lock."""
+    root = BASE / 'incoming'
+    installed = state.get('version')
+    cutoff = (time.time() if now is None else now) - UPLOAD_EXPIRY
+    valid_version = isinstance(installed, str) and re.fullmatch(r'\d+(?:\.\d+)+', installed)
+    removed = size = 0
+
+    def warn(error):
+        print(f'Upload cleanup skipped an entry: {error}', file=sys.stderr)
+
+    try:
+        if state.get('pending') or not root.is_dir() or root.is_symlink() or root.is_mount():
+            return 0, 0
+        device = root.stat().st_dev
+        for directory, dirs, names in os.walk(root, followlinks=False, onerror=warn):
+            parent = Path(directory)
+            allowed = []
+            for name in dirs:
+                branch = parent / name
+                try:
+                    info = branch.lstat()
+                    if stat.S_ISDIR(info.st_mode) and info.st_dev == device and not branch.is_mount():
+                        allowed.append(name)
+                except OSError as error:
+                    warn(error)
+            dirs[:] = allowed
+            for name in names:
+                archive = INCOMING_ARCHIVE.fullmatch(name)
+                partial = INCOMING_PARTIAL.fullmatch(name)
+                if not (archive or partial):
+                    continue
+                path = parent / name
+                try:
+                    info = path.lstat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_dev != device:
+                        continue
+                    obsolete = archive and valid_version and version(archive[1]) <= version(installed)
+                    if obsolete or (partial and info.st_mtime < cutoff):
+                        path.unlink()
+                        removed += 1
+                        size += info.st_size
+                except OSError as error:
+                    warn(error)
+    except OSError as error:
+        warn(error)
+    if removed:
+        print(f'Upload cleanup removed {removed} file(s), {size / GIB:.2f} GiB total.')
+    return removed, size
+
+
 def update(state, config, target, server, manual=False):
     if shutil.disk_usage(BASE).free < server['fileLength'] + 10 * GIB:
         raise RuntimeError('Insufficient free disk space for the pack and backups')
@@ -462,6 +518,7 @@ def update(state, config, target, server, manual=False):
                         backups = [str(stage), *state.get('backups', [])]
                         save(state, version=target, backup=str(stage), backups=backups[:2], pending=None, blocked=None,
                              failures=0, message=f'ATM10 {target} installed and responding')
+                        cleanup_uploads(state)
                         for expired in backups[2:]:
                             try:
                                 discard_release(Path(expired))
@@ -512,7 +569,7 @@ def check_result(state):
     return f'Update check passed. ATM10 {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
-MANAGER_VERSION = "1.0.6"
+MANAGER_VERSION = "1.0.7"
 MANAGER_REPO = 'gcartlidge/atm10-server-manager'
 MANAGER_CHECK_SECONDS = 15 * 60
 
@@ -674,6 +731,9 @@ def tick(config, check_only=False):
                     pass
             if responding and not state.get('seen_healthy'):
                 save(state, seen_healthy=True)
+        if time.time() - state.get('uploads_cleaned_at', 0) >= 86400:
+            cleanup_uploads(state)
+            save(state, uploads_cleaned_at=time.time())
         remember_player_activity(state)
         check_manager_release(state)
         keyfile = BASE / 'curseforge.key'

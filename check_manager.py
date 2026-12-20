@@ -113,6 +113,33 @@ with patch.object(manager, 'systemctl') as restart, \
         ('0.0.0.0', 8765), ('0.0.0.0', 8765), ('127.0.0.1', 8766)]
 
 
+with TemporaryDirectory() as temp, patch.object(manager, 'BASE', Path(temp)):
+    incoming = Path(temp) / 'incoming'
+    nested = incoming / 'nested'
+    nested.mkdir(parents=True)
+    old = incoming / 'ServerFiles-8.6.zip'
+    used = nested / 'ServerFiles-8.7.zip'
+    future = nested / 'ServerFiles-8.8.zip'
+    unknown = nested / 'my-world.zip'
+    stale = nested / ('ServerFiles-8.8.' + 'x'*32 + '.part')
+    fresh = incoming / ('ServerFiles-8.8.' + 'y'*32 + '.part')
+    backup = Path(temp) / 'ServerFiles-8.6.zip'
+    for entry in (old, used, future, unknown, stale, fresh, backup):
+        entry.write_bytes(b'abc')
+    current = manager.time.time()
+    manager.os.utime(stale, (current - 8*86400, current - 8*86400))
+    symlink = nested / 'ServerFiles-8.5.zip'
+    try:
+        symlink.symlink_to(backup)
+    except OSError:
+        pass
+    assert manager.cleanup_uploads({'version': '8.7', 'pending': {'target': '8.8'}}, current) == (0, 0)
+    assert manager.cleanup_uploads({'version': '8.7'}, current) == (3, 9)
+    assert all(not item.exists() for item in (old, used, stale))
+    assert all(item.exists() for item in (future, unknown, fresh, backup))
+    assert not symlink.exists() or symlink.is_symlink()
+
+
 changelog = '## 📦 [8.10] - 🗓️ 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
 page = b'<a href="/minecraft/modpacks/all-the-mods-10/files/123"><span>ServerFiles-8.10.zip</span></a>'
 with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(page)]):

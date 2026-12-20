@@ -74,3 +74,11 @@ The server keeps `manager.py.previous`, restarts the two web services only, and
 gives both dashboards up to 30 seconds per attempt to answer HTTP. It retries
 once, then restores only the previous manager source if both attempts fail.
 Unsuccessful versions are not automatically retried; use the dashboard to retry.
+
+### Upload cleanup
+
+After a verified pack upgrade and on a daily maintenance check, the manager
+recursively scans its incoming directory for versioned server-pack ZIPs at or
+below the installed version and abandoned manager upload chunks older than
+seven days. It does not follow symlinks, delete unrelated files or directories,
+or touch backups. Newer complete ZIPs are retained for installation or retry.

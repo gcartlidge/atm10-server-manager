@@ -31,4 +31,4 @@ jobs:
           gh release create "manager-v$version" atm10-manager.py install-atm10-manager.sh \
             --target "$GITHUB_SHA" --title "Manager $version" --generate-notes
 
-# Trigger publishing for statistics retention in 1.0.6.
+# Trigger publishing for upload cleanup in 1.0.7.
