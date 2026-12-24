@@ -82,3 +82,17 @@ recursively scans its incoming directory for versioned server-pack ZIPs at or
 below the installed version and abandoned manager upload chunks older than
 seven days. It does not follow symlinks, delete unrelated files or directories,
 or touch backups. Newer complete ZIPs are retained for installation or retry.
+
+### Crash reports
+
+The authenticated dashboard lists local Minecraft crash reports, journal
+entries around a selected crash, recent possible service failures, and the
+latest console output. Journal history depends on systemd retention.
+
+The interactive installer optionally accepts an existing OpenAI API key without
+echoing it. It saves it as `openai.key` in the manager data directory with
+owner-only permissions. Leave it blank to hide AI Analysis; the local crash
+page still works. For analysis, review or edit the excerpt (automatic redaction
+is best-effort), then explicitly submit it. The manager sends only that excerpt
+to OpenAI, using the Responses API with storage disabled; normal API charges
+and applicable provider data handling still apply.

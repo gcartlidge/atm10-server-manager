@@ -146,6 +146,19 @@ with patch.object(manager, 'console') as send, patch.object(manager.time, 'time'
     assert manager.online_roster() == 'George, Sam_2'
     send.assert_called_once_with('list')
 
+assert 'sk-exampleSecret12345' not in manager.redact_crash(
+    'token=sk-exampleSecret12345 client 192.0.2.1')
+with patch.object(manager, 'build_opener') as opener:
+    opener.return_value.open.return_value = io.BytesIO(json.dumps({
+        'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': 'Watchdog timeout'}]}]
+    }).encode())
+    assert manager.analyse_crash('test-only-key', 'edited log excerpt') == 'Watchdog timeout'
+    request = opener.return_value.open.call_args.args[0]
+    assert request.full_url == 'https://api.openai.com/v1/responses'
+    assert json.loads(request.data)['input'] == 'edited log excerpt'
+    assert json.loads(request.data)['store'] is False
+    assert request.get_header('Authorization') == 'Bearer test-only-key'
+
 changelog = '## 📦 [8.10] - 🗓️ 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
 page = b'<a href="/minecraft/modpacks/all-the-mods-10/files/123"><span>ServerFiles-8.10.zip</span></a>'
 with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(page)]):
@@ -357,6 +370,13 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 response = conn.getresponse()
                 assert response.status == 200
                 assert b'Run 2-minute Spark profile' in response.read()
+                conn.request('GET', '/crashes', headers=headers)
+                response = conn.getresponse()
+                assert response.status == 200
+                crash_page = response.read()
+                assert b'Unexpected service exits' in crash_page and b'Recent live console output' in crash_page
+                assert b'AI Analysis' not in crash_page
+
                 journal.reset_mock()
                 archive_buffer = io.BytesIO()
                 with manager.zipfile.ZipFile(archive_buffer, 'w') as pack:

@@ -80,6 +80,18 @@ if [[ ! -f "$base/curseforge.key" && -t 0 ]]; then
     unset api_key
 fi
 
+if [[ ! -e "$base/openai.key" && ! -L "$base/openai.key" && -t 0 ]]; then
+    if read -r -s -p 'OpenAI API key for manual crash analysis (Enter to skip): ' openai_key; then
+        printf '\n'
+        if [[ $openai_key =~ ^sk-[A-Za-z0-9_-]{10,500}$ ]]; then
+            (set -o noclobber; printf '%s\n' "$openai_key" > "$base/openai.key")
+        elif [[ -n $openai_key ]]; then
+            printf '%s\n' 'OpenAI key not saved: unexpected format.' >&2
+        fi
+    fi
+    unset openai_key
+fi
+
 cat > "$units/atm10.service" <<'UNIT'
 [Unit]
 Description=All the Mods 10 Minecraft server
