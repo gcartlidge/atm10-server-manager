@@ -34,3 +34,5 @@ jobs:
 # Trigger publishing for upload cleanup in 1.0.7.
 
 # Trigger publishing for the online player roster in 1.0.8.
+
+# Publish the crash reports viewer in 1.0.9.
