@@ -442,6 +442,7 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 token = re.search(r'name="token" value="([^"]+)"', body)
                 assert bool(token) == can_control
                 assert 'Upload server ZIP' in body
+                assert '<title>ATM10 server</title>' in body
                 assert 'href="/statistics"' in body
                 conn.request('GET', '/statistics', headers=headers)
                 response = conn.getresponse()

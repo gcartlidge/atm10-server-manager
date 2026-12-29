@@ -40,3 +40,5 @@ jobs:
 # Publish ATM11 profile support in 1.1.0.
 
 # Publish optional MiniMOTD setup for ATM11 in 1.1.1.
+
+# Publish profile-aware browser titles in 1.1.2.
