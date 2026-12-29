@@ -1,5 +1,6 @@
 import base64
 import ctypes
+from contextvars import ContextVar
 import datetime as dt
 import fcntl
 import hashlib
@@ -46,6 +47,180 @@ MINIMOTD_DIR = Path('config/MiniMOTD')
 LISTING_ACTIONS = {'motd', 'icon', 'mini-config', 'mini-icon', 'mini-reload'}
 
 
+AT11_PROJECT = 'https://www.curseforge.com/minecraft/modpacks/all-the-mods-11'
+PROFILE = ContextVar('pack_profile', default='atm10')
+
+
+def selection():
+    path = BASE / 'active-profile.json'
+    return read(path) if path.exists() else {'profile': 'atm10'}
+
+
+def pack():
+    return PROFILE.get()
+
+
+def pack_name():
+    return pack().upper()
+
+
+def live_path(profile=None):
+    return LIVE.with_name(LIVE.name + '-atm11') if (profile or pack()) == 'atm11' else LIVE
+
+
+def state_path(profile=None):
+    return BASE / 'state-atm11.json' if (profile or pack()) == 'atm11' else STATE
+
+
+def pack_dir(name):
+    return BASE / (name + '-atm11' if pack() == 'atm11' else name)
+
+
+def read_profile(profile):
+    path = state_path(profile)
+    return read(path) if path.exists() else {}
+
+
+def save_selection(**data):
+    write_listing_file(BASE / 'active-profile.json', json.dumps(data).encode())
+    sync_dir(BASE)
+
+
+def atm11_java(config):
+    explicit = config.get('atm11_java')
+    candidates = [explicit] if explicit else [
+        *(str(p) for p in sorted(Path('/usr/lib/jvm').glob('*/bin/java'))),
+        shutil.which('java'),
+    ]
+    for binary in filter(None, candidates):
+        try:
+            result = subprocess.run([binary, '-version'], capture_output=True, text=True, timeout=5)
+            if not result.returncode and re.search(r'\bversion "25(?:[."+-])', result.stderr + result.stdout):
+                return str(Path(binary).resolve())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    raise RuntimeError('Install Java 25 for ATM11 or set atm11_java to its executable in settings.json.')
+
+
+def uploaded_atm11():
+    root = pack_dir('incoming')
+    candidates = [(m[1], p) for p in root.glob('ServerFiles-*.zip')
+                  if not p.is_symlink() and p.is_file() and (m := INCOMING_ARCHIVE.fullmatch(p.name))]
+    return max(candidates, key=lambda item: version(item[0]), default=None)
+
+
+def configure_atm11(directory, config, fresh=False):
+    path = directory / 'server.properties'
+    props = path.read_bytes().decode('latin-1') if path.is_file() else ''
+    props = re.sub(r'(?m)^[ \t]*server-(?:port|ip)[ \t]*[=:].*\n?', '', props)
+    # Match ATM10's bind address and port but never copy its world or other settings.
+    original = properties(LIVE / 'server.properties')
+    bind = original.get('server-ip', '').strip()
+    additions = f'\nserver-port={int(config["port"])}\nserver-ip={bind}\n'
+    if fresh:
+        props = re.sub(r'(?m)^[ \t]*level-name[ \t]*[=:].*\n?', '', props)
+        additions += 'level-name=world\n'
+        world = directory / 'world'
+        if world.exists() or world.is_symlink():
+            raise RuntimeError('ATM11 ZIP already contains a world; use a clean server pack.')
+    write_listing_file(path, (props.rstrip() + additions).encode('latin-1'))
+
+
+def minecraft_port_open(config):
+    try:
+        with socket.create_connection((config['status_host'], config['port']), timeout=2):
+            return True
+    except ConnectionRefusedError:
+        return False
+    except OSError as error:
+        raise RuntimeError('Could not verify the Minecraft port is free.') from error
+
+
+def await_profile(config):
+    for _ in range(90):
+        if active() and status(config) is not None:
+            time.sleep(20)
+            if active() and status(config) is not None:
+                return
+        time.sleep(10)
+    raise RuntimeError('Minecraft did not become ready after switching.')
+
+
+def rollback_switch(config, transition):
+    stop()
+    save_selection(profile=transition['previous'])
+    if transition['was_running']:
+        start()
+
+
+def switch_profile(config, state, target):
+    previous = pack()
+    if target not in {'atm10', 'atm11'} or target == previous:
+        raise ValueError('Select the other server profile.')
+    was_running = active()
+    if (was_running and status(config) != 0) or (not was_running and minecraft_port_open(config)):
+        raise ValueError('Switch only when the running Minecraft server is healthy and empty.')
+    other_state = read_profile(target)
+    if any(other_state.get(k) for k in ('pending', 'backup_requested', 'backup_in_progress', 'upgrade_requested')):
+        raise ValueError('The target profile has unfinished maintenance.')
+    other = live_path(target)
+    if other.is_symlink():
+        raise ValueError('Refusing to use a symlink for the target server directory.')
+    if target == 'atm11':
+        atm11_java(config)
+        if not other.exists():
+            if not state.get('atm11_eula'):
+                raise ValueError('Accept the Minecraft EULA before creating the ATM11 server.')
+            marker = PROFILE.set(target)
+            try:
+                entry = uploaded_atm11()
+                if not entry:
+                    raise ValueError('Upload the official ATM11 server ZIP first.')
+                release_version, archive = entry
+                with tempfile.TemporaryDirectory(prefix='atm11-setup-', dir=other.parent) as folder:
+                    stage = extract_pack(archive, Path(folder))
+                    configure_atm11(stage, config, fresh=True)
+                    write_listing_file(stage / 'eula.txt', b'eula=true\n')
+                    (stage / '.atm10-managed-release').touch()
+                    subprocess.run(['sync', '-f', str(stage)], check=True, timeout=300)
+                    # Record the version before moving in the staged directory.
+                    save(other_state, version=release_version)
+                    stage.rename(other)
+                    sync_dir(other.parent)
+            finally:
+                PROFILE.reset(marker)
+    if not other.is_dir() or not any((other / name).is_file() for name in ('run.sh', 'startserver.sh')):
+        raise ValueError('Target profile is missing a supported server launcher.')
+    if target == 'atm11' and not other_state.get('version'):
+        raise ValueError('ATM11 exists but is not a managed install. Move it aside before installing.')
+    if (was_running and status(config) != 0) or (not was_running and minecraft_port_open(config)):
+        raise ValueError('Minecraft is no longer empty or ready. Switch cancelled.')
+    transition = {'profile': previous, 'previous': previous, 'was_running': was_running, 'switching': True}
+    save_selection(**transition)
+    try:
+        stop()  # Also cancels any systemd restart already queued.
+        if active() or minecraft_port_open(config):
+            raise RuntimeError('Minecraft has not stopped; refusing to switch.')
+        # Preserve manager-wide update preferences across profile changes.
+        marker = PROFILE.set(target)
+        try:
+            save(other_state, **{key: state[key] for key in (
+                'manager_auto_update', 'manager_checked', 'manager_latest',
+                'manager_update_activity', 'manager_failed_release', 'manager_install_requested')
+                if key in state})
+        finally:
+            PROFILE.reset(marker)
+        transition['profile'] = target
+        save_selection(**transition)
+        start()
+        await_profile(config)
+        save_selection(profile=target, notice=f'Switched to {target.upper()}.')
+    except Exception:
+        rollback_switch(config, transition)
+        raise
+
+
+
 def read(path):
     return json.loads(path.read_text())
 
@@ -56,7 +231,7 @@ def save(state, **changes):
         json.dump(state, output)
         output.flush()
         os.fsync(output.fileno())
-    os.replace(output.name, STATE)
+    os.replace(output.name, state_path())
     sync_dir(BASE)
 
 
@@ -139,11 +314,13 @@ def open_source(request, timeout, label):
 
 def release(key):
     def api(suffix):
-        url = 'https://api.curseforge.com/v1/mods/925200/files' + suffix
+        project_id = 1148445 if pack() == 'atm11' else 925200
+        url = f'https://api.curseforge.com/v1/mods/{project_id}/files' + suffix
         with open_source(Request(url, headers={'x-api-key': key, 'Accept': 'application/json'}), 25, 'CurseForge API') as response:
             return json.load(response)['data']
 
-    files = api('?gameVersion=1.21.1&pageSize=50')
+    game = '26.1.2' if pack() == 'atm11' else '1.21.1'
+    files = api(f'?gameVersion={game}&pageSize=50')
     for entry in sorted(files, key=lambda file: file['fileDate'], reverse=True):
         if entry.get('releaseType') != 1 or not entry.get('serverPackFileId'):
             continue
@@ -151,7 +328,7 @@ def release(key):
         match = re.fullmatch(r'ServerFiles-(\d+(?:\.\d+)+)\.zip', server['fileName'], re.I)
         if match and server.get('isServerPack') and server.get('releaseType') == 1:
             return match[1], server
-    raise RuntimeError('No matching ATM10 server pack found in the CurseForge response')
+    raise RuntimeError(f'No matching {pack_name()} server pack found in the CurseForge response')
 
 
 def version(value):
@@ -254,16 +431,16 @@ def extract_pack(archive, directory):
 
 def carry_over(stage, config):
     paths = (KEEP - {'world'}) | {config['world']} | set(config['preserve'])
-    if (LIVE / MINIMOTD_DIR / 'main.conf').is_file():
+    if (live_path() / MINIMOTD_DIR / 'main.conf').is_file():
         paths.add(MINIMOTD_DIR.as_posix())
         jar_pattern = '[Mm]ini[Mm][Oo][Tt][Dd]*.jar'
         if not any((stage / 'mods').glob(jar_pattern)):
-            paths.update(jar.relative_to(LIVE).as_posix()
-                         for jar in (LIVE / 'mods').glob(jar_pattern))
+            paths.update(jar.relative_to(live_path()).as_posix()
+                         for jar in (live_path() / 'mods').glob(jar_pattern))
     for name in sorted(paths):
         if not name or Path(name).is_absolute() or '..' in Path(name).parts or name == '.':
             raise RuntimeError('Invalid preserve path')
-        src, dst = LIVE / name, stage / name
+        src, dst = live_path() / name, stage / name
         if src.is_symlink():
             raise RuntimeError(f'Preserved path is a symlink: {name}')
         if src.is_dir():
@@ -337,10 +514,10 @@ def full_backup(state, config):
     try:
         if not was_running and status(config) is not None:
             raise RuntimeError('Minecraft is responding outside the service. Stop it cleanly first.')
-        size = int(subprocess.run(['du', '-sb', str(LIVE)], check=True, capture_output=True, text=True, timeout=120).stdout.split()[0])
+        size = int(subprocess.run(['du', '-sb', str(live_path())], check=True, capture_output=True, text=True, timeout=120).stdout.split()[0])
         if shutil.disk_usage(BASE).free < size + 2 * GIB:
             raise RuntimeError('Insufficient free space for a full server backup plus 2 GiB reserve.')
-        root = BASE / 'manual-backups'
+        root = pack_dir('manual-backups')
         root.mkdir(exist_ok=True)
         folder = Path(tempfile.mkdtemp(prefix=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%SZ-'), dir=root))
         save(state, backup_in_progress={'restart': was_running}, backup_activity='Stopping Minecraft to save the world.')
@@ -350,7 +527,7 @@ def full_backup(state, config):
             stopped = True
             save(state, backup_activity='Copying the full server installation. Please wait.')
             destination = folder / 'server'
-            shutil.copytree(LIVE, destination, symlinks=True)
+            shutil.copytree(live_path(), destination, symlinks=True)
             subprocess.run(['sync', '-f', str(destination)], check=True, timeout=300)
             save(state, last_manual_backup=str(destination), backup_activity='Full backup saved.',
                  last_manual_backup_at=dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC'))
@@ -369,11 +546,11 @@ def full_backup(state, config):
 def recover(state):
     pending = state['pending']
     previous = Path(pending['stage'])
-    if LIVE.stat().st_ino != pending['old_inode']:
+    if live_path().stat().st_ino != pending['old_inode']:
         if previous.stat().st_ino != pending['old_inode']:
             raise RuntimeError('Cannot identify the previous instance for rollback')
         stop()
-        exchange(LIVE, previous)
+        exchange(live_path(), previous)
     if not active():
         start()
     save(state, pending=None, blocked=pending['target'], failures=0,
@@ -383,7 +560,7 @@ def recover(state):
 
 def discard_release(stage):
     folder = stage.parent
-    if stage.name == 'server' and folder.parent == BASE and folder.name.startswith('release-'):
+    if stage.name == 'server' and folder.parent == BASE and folder.name.startswith('release-atm11-' if pack() == 'atm11' else 'release-'):
         shutil.rmtree(folder)
 
 
@@ -394,7 +571,7 @@ UPLOAD_EXPIRY = 7 * 86400
 
 def cleanup_uploads(state, now=None):
     """Prune manager-owned names only; caller holds manager.lock."""
-    root = BASE / 'incoming'
+    root = pack_dir('incoming')
     installed = state.get('version')
     cutoff = (time.time() if now is None else now) - UPLOAD_EXPIRY
     valid_version = isinstance(installed, str) and re.fullmatch(r'\d+(?:\.\d+)+', installed)
@@ -446,23 +623,25 @@ def cleanup_uploads(state, now=None):
 def update(state, config, target, server, manual=False):
     if shutil.disk_usage(BASE).free < server['fileLength'] + 10 * GIB:
         raise RuntimeError('Insufficient free disk space for the pack and backups')
-    folder = Path(tempfile.mkdtemp(prefix='release-', dir=BASE))
+    folder = Path(tempfile.mkdtemp(prefix='release-atm11-' if pack() == 'atm11' else 'release-', dir=BASE))
     preserve_folder = False
     try:
-        save(state, message=f'Downloading and verifying ATM10 {target}')
+        save(state, message=f'Downloading and verifying {pack_name()} {target}')
         stage = stage_pack(server, folder)
         if (not manual and not in_window(config)) or status(config) != 0 or not active():
             save(state, message=f'Update {target} deferred. Minecraft must be healthy and empty.')
             return
-        save(state, pending={'stage': str(stage), 'target': target, 'old_inode': LIVE.stat().st_ino},
-             message=f'Backing up and installing ATM10 {target}')
+        save(state, pending={'stage': str(stage), 'target': target, 'old_inode': live_path().stat().st_ino},
+             message=f'Backing up and installing {pack_name()} {target}')
         preserve_folder = True
         try:
             stop()
             carry_over(stage, config)
+            if pack() == 'atm11':
+                configure_atm11(stage, config)
             (stage / '.atm10-managed-release').touch()
             subprocess.run(['sync', '-f', str(stage)], check=True, timeout=300)
-            exchange(LIVE, stage)
+            exchange(live_path(), stage)
             start()
             for _ in range(60):
                 if active() and status(config) is not None:
@@ -470,7 +649,7 @@ def update(state, config, target, server, manual=False):
                     if active() and status(config) is not None:
                         backups = [str(stage), *state.get('backups', [])]
                         save(state, version=target, backup=str(stage), backups=backups[:2], pending=None, blocked=None,
-                             failures=0, message=f'ATM10 {target} installed and responding')
+                             failures=0, message=f'{pack_name()} {target} installed and responding')
                         cleanup_uploads(state)
                         for expired in backups[2:]:
                             try:
@@ -495,6 +674,16 @@ def in_window(config):
 
 def check_public(state):
     save(state, last_check=time.time(), checked=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'))
+    if pack() == 'atm11':
+        keyfile = BASE / 'curseforge.key'
+        if not keyfile.is_file():
+            return
+        try:
+            target, _ = release(keyfile.read_text().strip())
+            save(state, latest=target, public_checked=True, public_pack=None, public_error=None, listing_error=None)
+        except (OSError, RuntimeError) as error:
+            save(state, public_error=f'ATM11 update check unavailable: {error}'[:250])
+        return
     try:
         target, link, listing_error = public_release(state.get('version'))
         save(state, latest=target, public_pack=link, public_checked=True, public_error=None, listing_error=listing_error)
@@ -508,21 +697,21 @@ def check_result(state):
     latest = state.get('latest')
     installed = state.get('version')
     if not state.get('public_checked') or not latest:
-        return 'Waiting for first public check'
+        return 'Upload a verified ATM11 ZIP or configure the CurseForge API.' if pack() == 'atm11' else 'Waiting for first public check'
     if not installed:
-        return f'Update check passed. Latest release is ATM10 {latest}. Confirm the installed version to compare.'
+        return f'Update check passed. Latest release is {pack_name()} {latest}. Confirm the installed version to compare.'
     if version(installed) == version(latest):
-        return f'Update check passed. You’re up to date (ATM10 {installed}).'
+        return f'Update check passed. You’re up to date ({pack_name()} {installed}).'
     if version(installed) > version(latest):
-        return f'Update check passed. Installed ATM10 {installed} is newer than listed release {latest}.'
+        return f'Update check passed. Installed {pack_name()} {installed} is newer than listed release {latest}.'
     if state.get('public_pack'):
-        return f'Update check passed. ATM10 {latest} server pack is available.'
+        return f'Update check passed. {pack_name()} {latest} server pack is available.'
     if state.get('listing_error'):
-        return f'Update available: ATM10 {latest}. {state["listing_error"]}. Confirm the server ZIP on CurseForge.'
-    return f'Update check passed. ATM10 {latest} is listed. Its server ZIP has yet to be confirmed.'
+        return f'Update available: {pack_name()} {latest}. {state["listing_error"]}. Confirm the server ZIP on CurseForge.'
+    return f'Update check passed. {pack_name()} {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
-MANAGER_VERSION = "1.0.9"
+MANAGER_VERSION = "1.1.0"
 MANAGER_REPO = 'gcartlidge/atm10-server-manager'
 MANAGER_CHECK_SECONDS = 15 * 60
 
@@ -648,7 +837,17 @@ def tick(config, check_only=False):
             if check_only:
                 sys.exit('The manager is busy. Retry the check in a moment.')
             return
-        state = read(STATE)
+        selected = selection()
+        PROFILE.set(selected['profile'])
+        if selected.get('switching'):
+            if check_only:
+                sys.exit('A profile switch is being recovered.')
+            rollback_switch(config, selected)
+            save_selection(profile=selected['previous'], notice='Interrupted profile switch rolled back.')
+            return
+        if pack() == 'atm11':
+            config = dict(config, world='world')
+        state = read(state_path())
         if check_only:
             check_public(state)
             fields = ('version', 'latest', 'public_pack', 'checked', 'public_error', 'listing_error')
@@ -664,6 +863,15 @@ def tick(config, check_only=False):
             return
         if state.get('backup_requested'):
             full_backup(state, config)
+            return
+        if target_profile := state.get('switch_requested'):
+            save(state, switch_requested=None)
+            try:
+                switch_profile(config, state, target_profile)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
+                if not selection().get('switching'):
+                    save_selection(profile=pack(), notice=f'Switch failed: {error}'[:350])
+                print(f'Profile switch failed: {error}', file=sys.stderr)
             return
         if active():
             uptime = systemctl('show', '-p', 'ActiveEnterTimestampMonotonic', '--value', UNIT).stdout.strip()
@@ -686,12 +894,18 @@ def tick(config, check_only=False):
                 save(state, seen_healthy=True)
         if time.time() - state.get('uploads_cleaned_at', 0) >= 86400:
             cleanup_uploads(state)
+            if pack() == 'atm10':
+                context = PROFILE.set('atm11')
+                try:
+                    cleanup_uploads(read_profile('atm11'))
+                finally:
+                    PROFILE.reset(context)
             save(state, uploads_cleaned_at=time.time())
         remember_player_activity(state)
         check_manager_release(state)
         keyfile = BASE / 'curseforge.key'
         manual = state.get('upgrade_requested', False)
-        automatic = config.get('auto_update', False)
+        automatic = pack() == 'atm10' and config.get('auto_update', False)
         boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         first_check = state.get('checked_boot') != boot_id or not state.get('checked')
         if manual:
@@ -712,22 +926,27 @@ def tick(config, check_only=False):
         try:
             known_version = state.get('latest', '')
             local_ready = bool(manual and isinstance(known_version, str) and re.fullmatch(r'\d+(?:\.\d+)+', known_version) and
-                               (BASE / 'incoming' / f'ServerFiles-{known_version}.zip').is_file())
-            if keyfile.is_file() and not local_ready:
+                               (pack_dir('incoming') / f'ServerFiles-{known_version}.zip').is_file())
+            if pack() == 'atm11' and manual and (entry := uploaded_atm11()) and version(entry[0]) > version(state['version']):
+                target, archive = entry
+                server = {'local_archive': str(archive), 'fileLength': archive.stat().st_size}
+            elif keyfile.is_file() and not local_ready:
                 key = keyfile.read_text().strip()
                 target, server = release(key)
                 server['api_key'] = key
+            elif pack() == 'atm11':
+                raise RuntimeError('Upload a newer official ATM11 server ZIP or configure the CurseForge API key.')
             else:
                 try:
                     target, link, listing_error = public_release(state['version'])
                 except (RuntimeError, OSError):
                     target, link = state.get('latest'), state.get('public_pack')
-                    if not target or not link or not (BASE / 'incoming' / f'ServerFiles-{target}.zip').is_file():
+                    if not target or not link or not (pack_dir('incoming') / f'ServerFiles-{target}.zip').is_file():
                         raise
                 if version(target) <= version(state['version']):
                     save(state, message='No newer ATM10 release found.')
                     return
-                archive = BASE / 'incoming' / f'ServerFiles-{target}.zip'
+                archive = pack_dir('incoming') / f'ServerFiles-{target}.zip'
                 if archive.is_symlink() or not archive.is_file():
                     save(state, message=f'Download ServerFiles-{target}.zip from the official CurseForge Files page and copy it to {archive}.')
                     return
@@ -735,12 +954,12 @@ def tick(config, check_only=False):
             save(state, latest=target)
             if version(target) <= version(state['version']) or (not manual and target == state.get('blocked')):
                 if manual:
-                    save(state, message='No newer verified ATM10 release found.')
+                    save(state, message='No newer verified pack release found.')
                 return
             if (manual or in_window(config)) and active() and status(config) == 0:
                 update(state, config, target, server, manual=manual)
             else:
-                save(state, message=f'ATM10 {target} available. Minecraft must be healthy and empty to upgrade.')
+                save(state, message=f'{pack_name()} {target} available. Minecraft must be healthy and empty to upgrade.')
         except Exception as error:
             failure = str(error) if isinstance(error, (RuntimeError, OSError)) else type(error).__name__
             save(state, message=f'Upgrade failed. {failure}'[:350])
@@ -766,7 +985,7 @@ MOTD_LINE = re.compile(r'^[ \t]*motd[ \t]*[=:][^\r\n]*', re.M)
 
 
 def listing_motd():
-    match = MOTD_LINE.search((LIVE / 'server.properties').read_bytes().decode('latin-1'))
+    match = MOTD_LINE.search((live_path() / 'server.properties').read_bytes().decode('latin-1'))
     if not match:
         return ''
     raw = re.split('[=:]', match[0], maxsplit=1)[1].lstrip(' \t')
@@ -796,7 +1015,7 @@ def save_motd(value):
     encoded = value.encode('utf-16-be')
     escaped = ''.join(chr(unit) if 33 <= unit <= 126 and unit != 92 else f'\\u{unit:04x}'
                       for (unit,) in struct.iter_unpack('>H', encoded))
-    path = LIVE / 'server.properties'
+    path = live_path() / 'server.properties'
     source = path.read_bytes().decode('latin-1')
     matches = list(MOTD_LINE.finditer(source))
     if any(len(match[0]) - len(match[0].rstrip('\\')) & 1 for match in matches):
@@ -822,7 +1041,7 @@ def save_icon(value, path=None):
             break
         has_data |= kind == b'IDAT' and size > 0
         if kind == b'IEND' and size == 0 and end == len(png) and has_data:
-            write_listing_file(path if path is not None else LIVE / 'server-icon.png', png)
+            write_listing_file(path if path is not None else live_path() / 'server-icon.png', png)
             return
         offset = end
     raise ValueError('The PNG is incomplete or corrupt.')
@@ -860,7 +1079,20 @@ def control(action, command):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('Maintenance is in progress. Try again when it finishes.') from None
-        state = read(STATE)
+        selected = selection()
+        if selected.get('switching') or selected['profile'] != pack():
+            raise ValueError('The server profile changed or is switching. Refresh the dashboard.')
+        state = read(state_path())
+        if state.get('switch_requested'):
+            raise ValueError('A profile switch is queued. Refresh the dashboard shortly.')
+        if action in {'switch-atm10', 'switch-atm11'}:
+            if any(state.get(key) for key in ('pending', 'backup_requested', 'backup_in_progress', 'upgrade_requested')):
+                raise ValueError('Wait for Minecraft maintenance to finish.')
+            target = action.removeprefix('switch-')
+            if target == pack():
+                raise ValueError('That profile is already selected.')
+            save(state, switch_requested=target, atm11_eula=command == 'accept')
+            return f'Switch to {target.upper()} queued. Refresh the dashboard for progress.'
         if state.get('pending'):
             raise ValueError('An update is awaiting rollback. Try again after recovery.')
         if action == 'backup':
@@ -877,7 +1109,7 @@ def control(action, command):
             save(state, backup_requested=True, backup_activity='Full backup queued.',
                  manual_backup_request_ids=(recent + [command])[-128:])
             return 'Full backup queued. Check Backup activity below.'
-        mini_dir = LIVE / MINIMOTD_DIR
+        mini_dir = live_path() / MINIMOTD_DIR
         mini_config = mini_dir / 'main.conf'
         if action.startswith('mini-') and not mini_config.is_file():
             raise ValueError('MiniMOTD main.conf was not found.')
@@ -907,7 +1139,7 @@ def control(action, command):
             return 'Start requested. Watch the status above.'
         if action == 'upgrade':
             if not state.get('version'):
-                raise ValueError('Confirm the installed ATM10 version first.')
+                raise ValueError('Confirm the installed pack version first.')
             save(state, upgrade_requested=True)
             return 'Upgrade queued. It will run if Minecraft is healthy and empty.'
         if action == 'stop' or (action == 'command' and command.strip().removeprefix('/').lower() in {'stop', 'minecraft:stop'}):
@@ -1062,7 +1294,7 @@ ANALYSIS_LIMIT = 24000
 
 
 def crash_report_names():
-    folder = LIVE / 'crash-reports'
+    folder = live_path() / 'crash-reports'
     if folder.is_symlink() or not folder.is_dir():
         return []
     return sorted((p.name for p in folder.iterdir()
@@ -1073,7 +1305,7 @@ def crash_report_names():
 def crash_report(name):
     if not CRASH_NAME.fullmatch(name):
         raise ValueError('Invalid crash report.')
-    directory = os.open(LIVE / 'crash-reports', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    directory = os.open(live_path() / 'crash-reports', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(fd, 'rb') as stream:
@@ -1160,11 +1392,14 @@ def dashboard(config, admin=False):
     analysis_slot = threading.BoundedSemaphore(1)
 
     class Handler(BaseHTTPRequestHandler):
+        def form_token(self):
+            return token if pack() == 'atm10' else token + '-atm11'
+
         def upload_pack(self):
             if not self.authenticated():
                 self.send_error(401)
                 return
-            if not secrets.compare_digest(self.headers.get('X-Upload-Token', '').encode(), token.encode()):
+            if not secrets.compare_digest(self.headers.get('X-Upload-Token', '').encode(), self.form_token().encode()):
                 self.send_error(403)
                 return
             try:
@@ -1172,6 +1407,9 @@ def dashboard(config, admin=False):
                                          ('Content-Length', 'X-Upload-Offset', 'X-Upload-Size'))
                 target = self.headers.get('X-Pack-Version', '')
                 upload_id = self.headers.get('X-Upload-Id', '')
+                profile = self.headers.get('X-Pack-Profile', 'atm10')
+                if profile not in {'atm10', 'atm11'}:
+                    raise ValueError('Unknown upload profile.')
                 if not re.fullmatch(r'[A-Za-z0-9_-]{32}', upload_id) or not re.fullmatch(r'\d+(?:\.\d+)+', target) or not 0 < length <= 8 * 1024**2 or not 0 <= offset < total <= 8 * GIB or offset + length > total:
                     raise ValueError('Invalid upload range or version.')
                 with (BASE / 'manager.lock').open('a') as lock:
@@ -1180,10 +1418,16 @@ def dashboard(config, admin=False):
                     except BlockingIOError:
                         self.send_error(409, 'Manager busy; retry this chunk.')
                         return
-                    state = read(STATE)
-                    if target != state.get('latest') or not state.get('version') or version(target) <= version(state['version']) or state.get('pending'):
-                        raise ValueError('Refresh the page and select the latest server pack.')
-                    incoming = BASE / 'incoming'
+                    if selection().get('switching') or selection()['profile'] != pack():
+                        raise ValueError('The server profile changed. Refresh the dashboard.')
+                    state = read_profile(profile)
+                    if state.get('pending') or (state.get('version') and version(target) <= version(state['version'])):
+                        raise ValueError('Select a newer ZIP after maintenance finishes.')
+                    if profile == 'atm10' and (target != state.get('latest') or not state.get('version') or pack() != 'atm10'):
+                        raise ValueError('Refresh the page and select the latest ATM10 server pack.')
+                    incoming = BASE / ('incoming-atm11' if profile == 'atm11' else 'incoming')
+                    if incoming.is_symlink():
+                        raise ValueError('Invalid upload directory.')
                     incoming.mkdir(exist_ok=True)
                     archive = incoming / f'ServerFiles-{target}.zip'
                     partial = incoming / f'ServerFiles-{target}.{upload_id}.part'
@@ -1278,6 +1522,7 @@ def dashboard(config, admin=False):
             return self.headers.get('Host') == admin_host
 
         def do_POST(self):
+            PROFILE.set(selection()['profile'])
             if not self.can_control() or self.path not in {'/login', '/logout', '/control', '/listing', '/upload-pack', '/crash-analysis'}:
                 self.send_error(404)
                 return
@@ -1305,7 +1550,7 @@ def dashboard(config, admin=False):
                 self.send_error(401)
                 return
             try:
-                if not secrets.compare_digest(form.get('token', [''])[0].encode(), token.encode()):
+                if not secrets.compare_digest(form.get('token', [''])[0].encode(), self.form_token().encode()):
                     self.send_error(403)
                     return
                 if self.path == '/crash-analysis':
@@ -1363,6 +1608,7 @@ def dashboard(config, admin=False):
                 self.render(message)
 
         def do_GET(self):
+            PROFILE.set(selection()['profile'])
             if not self.can_control():
                 self.send_error(403)
                 return
@@ -1385,7 +1631,7 @@ def dashboard(config, admin=False):
                 except (OSError, RuntimeError, subprocess.TimeoutExpired):
                     self.send_error(503, 'Minecraft journal unavailable')
                     return
-                state = read(STATE)
+                state = read(state_path())
                 payload = json.dumps({'output': result.stdout[-65536:], 'backup_activity': backup_status(state), 'last_manual_backup': state.get('last_manual_backup', ''), 'last_manual_backup_at': backup_date(state)}).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json; charset=utf-8')
@@ -1416,6 +1662,7 @@ def dashboard(config, admin=False):
             self.render()
 
         def render_crashes(self, selected='', excerpt=None, answer=''):
+            token = self.form_token()
             try:
                 names = crash_report_names()
             except OSError:
@@ -1462,6 +1709,7 @@ def dashboard(config, admin=False):
             self.wfile.write(body)
 
         def render_statistics(self, message=''):
+            token = self.form_token()
             try:
                 zone = ZoneInfo(config.get('timezone', 'Europe/London'))
             except ZoneInfoNotFoundError:
@@ -1479,7 +1727,7 @@ def dashboard(config, admin=False):
             except (OSError, subprocess.SubprocessError):
                 login, samples, reports = {}, [], {}
                 note = 'Minecraft journal unavailable; try again shortly.'
-            login = merge_player_activity(read(STATE).get('player_activity', {}), login)
+            login = merge_player_activity(read(state_path()).get('player_activity', {}), login)
             players = ''.join(f'<tr><td>{html.escape(name)}</td><td>{count}</td><td>{date(joined) if joined is not None else chr(8212)}</td><td>{date(left) if left is not None else chr(8212)}</td></tr>'
                               for name, count, joined, left in sorted(login.values(), key=lambda r: -max(r[2] or 0, r[3] or 0)))
             timing = ''.join(f'<tr><td>{date(r["at"])}</td><td>{r["tps"]:g}</td><td>{r["median"]:g}</td><td>{r["p95"]:g}</td></tr>'
@@ -1512,14 +1760,15 @@ def dashboard(config, admin=False):
             self.wfile.write(body)
 
         def render(self, message=''):
-            state = read(STATE)
+            token = self.form_token()
+            state = read(state_path())
             online = status(config)
-            disk = shutil.disk_usage(LIVE)
+            disk = shutil.disk_usage(live_path())
             service = systemctl('is-active', UNIT, check=False).stdout.strip()
             restarts = systemctl('show', '-p', 'NRestarts', '--value', UNIT).stdout.strip()
             cards = {'Minecraft': 'Responding' if online is not None else service.title(),
                      'Players online': online if online is not None else 'Unavailable',
-                     'Installed ATM10': state.get('version') or 'Unconfirmed',
+                     f'Installed {pack_name()}': state.get('version') or 'Unconfirmed',
                      'Latest release': state.get('latest') or 'Unchecked',
                      'Service restarts': restarts or '0', 'Disk free': f'{disk.free / GIB:.1f} GiB'}
             metrics = ''.join(
@@ -1529,7 +1778,7 @@ def dashboard(config, admin=False):
                 for label, value in cards.items())
             details = {'Update activity': check_result(state),
                        'Last update check': state.get('checked') or 'Pending',
-                       'Automatic updates': 'Enabled' if config.get('auto_update', False) else 'Off',
+                       'Automatic updates': 'Enabled' if pack() == 'atm10' and config.get('auto_update', False) else 'Off',
                        'Maintenance': f"{config['maintenance_start']:02}:00–{config['maintenance_end']:02}:00 {config['timezone']}",
                        'Rollback snapshot': state.get('backup') or 'Created on first successful update',
                        'Hang recovery': 'Enabled' if config['hang_restart'] else 'Disabled'}
@@ -1545,12 +1794,39 @@ def dashboard(config, admin=False):
             if state.get('public_error'):
                 notice = f"<p role='status'>{html.escape(state['public_error'])}</p>"
             elif state.get('public_pack') and state.get('latest') and (not state.get('version') or version(state['latest']) > version(state['version'])):
-                notice = f"<p role='status'>ATM10 {html.escape(state['latest'])} server pack available. <a href='{html.escape(state['public_pack'], quote=True)}'>View on CurseForge</a></p>"
+                notice = f"<p role='status'>{pack_name()} {html.escape(state['latest'])} server pack available. <a href='{html.escape(state['public_pack'], quote=True)}'>View on CurseForge</a></p>"
             elif state.get('public_checked') and state.get('version') and version(state['latest']) > version(state['version']):
-                notice = f'<p role="status">ATM10 {html.escape(state["latest"])} available. Confirm and download the server ZIP from <a href="{PROJECT}/files/all">CurseForge Files</a>.</p>'
+                notice = f'<p role="status">{pack_name()} {html.escape(state["latest"])} available. Confirm and download the server ZIP from <a href="{AT11_PROJECT if pack() == "atm11" else PROJECT}/files/all">CurseForge Files</a>.</p>'
             refresh = '<meta http-equiv="refresh" content="30">'
             nonce = secrets.token_urlsafe(24)
+            profile_panel = ''
             if self.can_control():
+                selected = selection()
+                other = 'atm11' if pack() == 'atm10' else 'atm10'
+                atm11 = read_profile('atm11')
+                installed11 = live_path('atm11').is_dir() and bool(atm11.get('version'))
+                eula = ('<label><input type="checkbox" name="command" value="accept" required> '
+                        'I accept the <a href="https://www.minecraft.net/eula">Minecraft EULA</a> for the new ATM11 install.</label>'
+                        if other == 'atm11' and not installed11 else '')
+                with_profile = PROFILE.set('atm11')
+                try:
+                    upload11 = uploaded_atm11()
+                finally:
+                    PROFILE.reset(with_profile)
+                staged = (f'ATM11 ZIP ready: {html.escape(upload11[1].name)}.'
+                          if upload11 else 'No ATM11 ZIP uploaded.')
+                progress_text = ('Switching profiles…' if selected.get('switching') else
+                                 'Switch queued…' if state.get('switch_requested') else selected.get('notice', ''))
+                profile_panel = f'''<h2>Server profiles</h2><article>
+<p>Selected: <strong>{pack_name()}</strong> ATM11: {html.escape(atm11.get('version') if installed11 else 'Not installed')}.</p>
+<p>Both profiles use the same port. Switching requires the active server to be empty.</p>
+<p role="status">{html.escape(progress_text)}</p>
+<form method="post" action="/control"><input type="hidden" name="token" value="{token}">{eula}
+<button name="action" value="switch-{other}">Switch to {other.upper()}</button></form>
+<p>{staged} <a href="{AT11_PROJECT}/files/all">Official ATM11 files</a></p>
+<form class="pack-upload" data-profile="atm11" data-token="{token}" data-upload-id="{nonce}">
+<label for="atm11-zip">Official ATM11 ServerFiles ZIP</label><input id="atm11-zip" type="file" accept=".zip,application/zip" required>
+<button>Upload ATM11 ZIP</button><progress value="0" max="100"></progress><p class="pack-status" role="status"></p></form></article>'''
                 refresh = ''
                 try:
                     motd = listing_motd()
@@ -1559,7 +1835,7 @@ def dashboard(config, admin=False):
                 listing = f'''<h2>Server listing</h2><article><small>Changes apply after restarting Minecraft.</small>
 <form class="listing-form" data-action="motd" method="post" action="/listing"><input type="hidden" name="token" value="{token}"><input type="hidden" name="action" value="motd"><label for="motd">Message of the day</label><textarea id="motd" name="command" maxlength="256" rows="2">{html.escape(motd)}</textarea><button>Save MOTD</button></form>
 <form class="listing-form" data-action="icon" method="post" action="/listing"><input type="hidden" name="token" value="{token}"><input type="hidden" name="action" value="icon"><label for="server-icon">Server icon (64 × 64 PNG)</label><input id="server-icon" type="file" accept="image/png,.png" required><button>Save icon</button></form><p id="listing-status" role="status"></p></article>'''
-                mini_path = LIVE / MINIMOTD_DIR / 'main.conf'
+                mini_path = live_path() / MINIMOTD_DIR / 'main.conf'
                 if mini_path.is_file():
                     try:
                         with mini_path.open('rb') as source:
@@ -1578,9 +1854,9 @@ def dashboard(config, admin=False):
                 if state.get('version'):
                     notice += f'<form method="post" action="/control"><input type="hidden" name="token" value="{token}"><button name="action" value="upgrade">Try upgrade</button></form>'
                     latest = state.get('latest')
-                    if latest and version(latest) > version(state['version']):
-                        ready = (BASE / 'incoming' / f'ServerFiles-{latest}.zip').is_file()
-                        notice += f'''<h2>Server pack</h2><article><p>{'ZIP ready for upgrade.' if ready else 'Download the official ZIP, then upload it here.'}</p><form id="pack-upload" data-version="{html.escape(latest, quote=True)}" data-token="{token}" data-upload-id="{nonce}"><label for="pack-file">ServerFiles-{html.escape(latest)}.zip</label><input id="pack-file" type="file" accept=".zip,application/zip" required><button>Upload server ZIP</button></form><progress id="pack-progress" max="100" value="0" style="width:100%"></progress><p id="pack-status" role="status"></p></article>'''
+                    if pack() == 'atm10' and latest and version(latest) > version(state['version']):
+                        ready = (pack_dir('incoming') / f'ServerFiles-{latest}.zip').is_file()
+                        notice += f'''<h2>Server pack</h2><article><p>{'ZIP ready for upgrade.' if ready else 'Download the official ZIP, then upload it here.'}</p><form id="pack-upload" class="pack-upload" data-profile="atm10" data-version="{html.escape(latest, quote=True)}" data-token="{token}" data-upload-id="{nonce}"><label for="pack-file">ServerFiles-{html.escape(latest)}.zip</label><input id="pack-file" type="file" accept=".zip,application/zip" required><button>Upload server ZIP</button></form><progress id="pack-progress" max="100" value="0" style="width:100%"></progress><p id="pack-status" class="pack-status" role="status"></p></article>'''
                 else:
                     notice += '<p><button disabled>Try upgrade</button> <small>Requires a confirmed installed version.</small></p>'
                 controls = f'''<h2>Server controls</h2><article><p id="command-status" role="status">{html.escape(message)}</p>
@@ -1611,14 +1887,14 @@ if (roster) {{
         }}
     }});
 }}
-const packForm = document.getElementById('pack-upload');
-if (packForm) packForm.addEventListener('submit', async event => {{
+for (const packForm of document.querySelectorAll('.pack-upload')) packForm.addEventListener('submit', async event => {{
     event.preventDefault();
-    const file = document.getElementById('pack-file').files[0];
-    const feedback = document.getElementById('pack-status');
-    const progress = document.getElementById('pack-progress');
+    const file = packForm.querySelector('input[type=file]').files[0];
+    const feedback = packForm.querySelector('.pack-status');
+    const progress = packForm.querySelector('progress');
     const button = packForm.querySelector('button');
-    if (!file || file.name !== `ServerFiles-${{packForm.dataset.version}}.zip` || !file.size || file.size > 8 * 1024**3) {{
+    const match = file && file.name.match(/^ServerFiles-([0-9]+(?:[.][0-9]+)+)[.]zip$/);
+    if (!match || (packForm.dataset.version && match[1] !== packForm.dataset.version) || !file.size || file.size > 8 * 1024**3) {{
         feedback.textContent = 'Select the matching official server ZIP (up to 8 GiB).';
         return;
     }}
@@ -1627,7 +1903,7 @@ if (packForm) packForm.addEventListener('submit', async event => {{
     try {{
         for (let offset = 0; offset < file.size;) {{
             const chunk = file.slice(offset, offset + 8 * 1024**2);
-            const headers = {{'Content-Type': 'application/octet-stream', 'X-Upload-Token': packForm.dataset.token, 'X-Pack-Version': packForm.dataset.version, 'X-Upload-Id': packForm.dataset.uploadId, 'X-Upload-Offset': String(offset), 'X-Upload-Size': String(file.size)}};
+            const headers = {{'Content-Type': 'application/octet-stream', 'X-Upload-Token': packForm.dataset.token, 'X-Pack-Version': match[1], 'X-Pack-Profile': packForm.dataset.profile, 'X-Upload-Id': packForm.dataset.uploadId, 'X-Upload-Offset': String(offset), 'X-Upload-Size': String(file.size)}};
             feedback.textContent = `Uploading ${{Math.floor(100 * offset / file.size)}}%…`;
             let response;
             for (let attempt = 0; attempt < 10; attempt++) {{
@@ -1639,7 +1915,7 @@ if (packForm) packForm.addEventListener('submit', async event => {{
             offset += chunk.size;
             progress.value = 100 * offset / file.size;
         }}
-        feedback.textContent = 'Upload complete. Click Try upgrade when ready.';
+        feedback.textContent = packForm.dataset.profile === 'atm11' ? 'ATM11 ZIP uploaded. Refresh before switching or upgrading.' : 'Upload complete. Click Try upgrade when ready.';
     }} catch (error) {{
         feedback.textContent = error.message + ' Select the file and retry.';
     }} finally {{
@@ -1730,7 +2006,7 @@ refreshConsole();
 <style>form{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}}button,input:not([type=hidden]){{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #64836b}}button{{color:#101813;background:#ceefae;cursor:pointer}}input:not([type=hidden]){{background:#101813;color:#e8f2e9;flex:1;min-width:140px}}a{{color:#ceefae}}pre{{height:19rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#101813;padding:12px;border-radius:6px;margin-bottom:0}}</style>
 <style>textarea{{background:#101813;color:#e8f2e9;border:1px solid #64836b;border-radius:6px;font:inherit;padding:8px;flex:1;min-width:min(180px,100%)}}</style>
 {STAT_BUTTON_STYLES}
-<main><form method="post" action="/logout"><input type="hidden" name="token" value="{token}"><button>Sign out</button></form><h1>ATM10 server</h1><nav class="stat-actions" aria-label="Dashboard navigation"><a href="/statistics" class="stat-action stat-action--primary">Server statistics <span class="stat-icon" aria-hidden="true">&#8594;</span></a><a class="stat-action" href="/crashes">Crash reports</a></nav><section>{metrics}</section>{notice}{listing}{controls}<h2>Maintenance</h2><dl>{rows}</dl>{manager_panel}</main></html>'''.encode()
+<main><form method="post" action="/logout"><input type="hidden" name="token" value="{token}"><button>Sign out</button></form><h1>{pack_name()} server</h1><nav class="stat-actions" aria-label="Dashboard navigation"><a href="/statistics" class="stat-action stat-action--primary">Server statistics <span class="stat-icon" aria-hidden="true">&#8594;</span></a><a class="stat-action" href="/crashes">Crash reports</a></nav><section>{metrics}</section>{profile_panel}{notice}{listing}{controls}<h2>Maintenance</h2><dl>{rows}</dl>{manager_panel}</main></html>'''.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
@@ -1747,6 +2023,13 @@ refreshConsole();
 
 
 def launch():
+    PROFILE.set(selection()['profile'])
+    if pack() == 'atm11':
+        java = atm11_java(read(CONFIG))
+        os.environ['JAVA_HOME'] = str(Path(java).parent.parent)
+        os.environ['PATH'] = str(Path(java).parent) + os.pathsep + os.environ.get('PATH', '')
+        os.environ['ATM11_RESTART'] = 'false'
+    os.chdir(live_path())
     # The service manager handles restarts. Never let the pack launcher loop on stop.
     os.environ['ATM10_RESTART'] = 'false'
     try:
@@ -1759,9 +2042,9 @@ def launch():
     os.dup2(fd, 0, inheritable=True)
     if fd != 0:
         os.close(fd)
-    if (LIVE / '.atm10-managed-release').is_file() and (LIVE / 'startserver.sh').is_file() and not (LIVE / 'run.sh').is_file():
-        os.execv('/bin/bash', ['bash', str(LIVE / 'startserver.sh'), 'nogui'])
-    os.execv('/bin/sh', ['sh', str(LIVE / 'run.sh'), 'nogui'])
+    if (live_path() / '.atm10-managed-release').is_file() and (live_path() / 'startserver.sh').is_file() and not (live_path() / 'run.sh').is_file():
+        os.execv('/bin/bash', ['bash', str(live_path() / 'startserver.sh'), 'nogui'])
+    os.execv('/bin/sh', ['sh', str(live_path() / 'run.sh'), 'nogui'])
 
 
 if __name__ == '__main__':

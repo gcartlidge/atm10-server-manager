@@ -159,6 +159,63 @@ with patch.object(manager, 'build_opener') as opener:
     assert json.loads(request.data)['store'] is False
     assert request.get_header('Authorization') == 'Bearer test-only-key'
 
+with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
+    base = Path(temp)
+    live = base / 'serverfiles'
+    live.mkdir()
+    (live / 'run.sh').write_text('echo atm10')
+    (live / 'server.properties').write_text('server-port=25567\nserver-ip=127.0.0.1\n')
+    (live / 'world').mkdir()
+    (live / 'world' / 'level.dat').write_text('ATM10 world')
+    stack.enter_context(patch.object(manager, 'BASE', base))
+    stack.enter_context(patch.object(manager, 'LIVE', live))
+    stack.enter_context(patch.object(manager, 'STATE', base / 'state.json'))
+    stack.enter_context(patch.object(manager.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 50*manager.GIB})()))
+    stack.enter_context(patch.object(manager.subprocess, 'run'))
+    stack.enter_context(patch.object(manager, 'atm11_java', return_value='/java25/bin/java'))
+    stack.enter_context(patch.object(manager, 'minecraft_port_open', return_value=False))
+    archive = base / 'incoming-atm11' / 'ServerFiles-1.0.0.zip'
+    archive.parent.mkdir()
+    with manager.zipfile.ZipFile(archive, 'w') as zip_file:
+        zip_file.writestr('startserver.sh', 'echo atm11')
+        zip_file.writestr('mods/example.jar', '')
+    state = {'version': '8.7', 'atm11_eula': True}
+    config = {'port': 25567}
+    running = [True]
+    events = []
+    def switch_stop():
+        events.append(('stop', manager.selection()['profile']))
+        running[0] = False
+    def switch_start():
+        events.append(('start', manager.selection()['profile']))
+        running[0] = True
+    stack.enter_context(patch.object(manager, 'active', side_effect=lambda: running[0]))
+    stack.enter_context(patch.object(manager, 'status', side_effect=lambda _: 0 if running[0] else None))
+    stack.enter_context(patch.object(manager, 'stop', side_effect=switch_stop))
+    stack.enter_context(patch.object(manager, 'start', side_effect=switch_start))
+    ready = stack.enter_context(patch.object(manager, 'await_profile'))
+    manager.switch_profile(config, state, 'atm11')
+    assert manager.selection()['profile'] == 'atm11'
+    assert events == [('stop', 'atm10'), ('start', 'atm11')]
+    assert (live / 'world' / 'level.dat').read_text() == 'ATM10 world'
+    assert not (manager.live_path('atm11') / 'world').exists()
+    assert manager.properties(manager.live_path('atm11') / 'server.properties')['server-port'] == '25567'
+    assert manager.read_profile('atm11')['version'] == '1.0.0'
+    context = manager.PROFILE.set('atm11')
+    try:
+        ready.side_effect = RuntimeError('target failed')
+        try:
+            manager.switch_profile(config, {'version': '1.0.0'}, 'atm10')
+        except RuntimeError:
+            assert manager.selection()['profile'] == 'atm11'
+            assert events[-4:] == [('stop', 'atm11'), ('start', 'atm10'),
+                                   ('stop', 'atm10'), ('start', 'atm11')]
+        else:
+            raise AssertionError('Failed profile startup did not roll back')
+    finally:
+        manager.PROFILE.reset(context)
+
+
 changelog = '## 📦 [8.10] - 🗓️ 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
 page = b'<a href="/minecraft/modpacks/all-the-mods-10/files/123"><span>ServerFiles-8.10.zip</span></a>'
 with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(page)]):
@@ -392,6 +449,17 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                     assert response.status == 204, response.read()
                     response.read()
                 assert archive_path.read_bytes() == data
+                upload_headers.update({'X-Pack-Profile': 'atm11', 'X-Pack-Version': '1.0.0',
+                                       'X-Upload-Offset': '0'})
+                conn.request('POST', '/upload-pack', data, headers=upload_headers)
+                response = conn.getresponse()
+                assert response.status == 204, response.read()
+                response.read()
+                assert (base / 'incoming-atm11' / 'ServerFiles-1.0.0.zip').read_bytes() == data
+                assert manager.selection()['profile'] == 'atm10'
+                assert not manager.live_path('atm11').exists()
+                assert archive_path.read_bytes() == data
+
                 assert ('without the leading slash' in body) == can_control
                 conn.request('GET', '/console', headers=headers)
                 response = conn.getresponse()

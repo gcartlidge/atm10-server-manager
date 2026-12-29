@@ -96,3 +96,29 @@ page still works. For analysis, review or edit the excerpt (automatic redaction
 is best-effort), then explicitly submit it. The manager sends only that excerpt
 to OpenAI, using the Responses API with storage disabled; normal API charges
 and applicable provider data handling still apply.
+
+### ATM10 and ATM11 profiles
+
+Manager 1.1.0 adds an optional independent ATM11 installation at
+`~/serverfiles-atm11`. The existing `~/serverfiles` remains ATM10 by default,
+and installing the manager does not select ATM11. Both profiles share the
+same systemd Minecraft service and port, so only the selected one can run.
+The profile switch requires any running server to be healthy and empty.
+The new installation is staged before stopping ATM10; if the target fails
+to start, the manager attempts to restore the previous selection.
+
+1. Install Java 25 **alongside** ATM10's current Java runtime; leave the
+   system default unchanged. The manager checks `/usr/lib/jvm` and PATH,
+   or use the optional `atm11_java` setting for an explicit executable.
+2. Download a clean ATM11 server pack from the ATM11 CurseForge project
+   and upload its `ServerFiles-<version>.zip` in **Server profiles**. The
+   filename alone cannot prove the pack identity; don't upload an ATM10 ZIP
+   here.
+3. When the server is empty, accept the Minecraft EULA for the new install
+   and click **Switch to ATM11**. Refresh the dashboard for progress. ATM11
+   creates a separate world. Repeat with **Switch to ATM10** to return.
+
+The ATM11 world, version state, uploaded ZIPs, and backups are separate.
+ATM11 upgrades are manual, using a newer uploaded ATM11 ZIP or the configured
+CurseForge API key. The journal is shared by both profiles. Existing ATM10
+auto-update settings still apply to ATM10 only.
