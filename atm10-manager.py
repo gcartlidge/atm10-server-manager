@@ -798,7 +798,7 @@ def check_result(state):
     return f'Update check passed. {pack_name()} {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
-MANAGER_VERSION = "1.1.3"
+MANAGER_VERSION = "1.1.4"
 MANAGER_REPO = 'gcartlidge/atm10-server-manager'
 MANAGER_CHECK_SECONDS = 15 * 60
 
@@ -834,7 +834,10 @@ def dashboard_ready(host, port, timeout):
     try:
         conn.request('GET', '/', headers={'Host': f'{host}:{port}'})
         response = conn.getresponse()
-        return response.status == 200 and b'ATM10 sign in' in response.read(8192)
+        if response.status != 200:
+            return False
+        body = response.read(8192)
+        return b'name="atm-panel-health" content="ready"' in body or b'<h1>ATM10 sign in</h1>' in body
     except (OSError, HTTPException):
         return False
     finally:
@@ -1555,8 +1558,9 @@ def dashboard(config, admin=False):
 
         def login_page(self, message='', code=200):
             body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · {pack_name()} server</title>
+<meta name="atm-panel-health" content="ready"><!-- ATM10 sign in: readiness marker for older updaters -->
 <style>*{{box-sizing:border-box}}body{{margin:0;background:#101813;color:#e8f2e9;font:16px system-ui;min-height:100vh;display:grid;place-items:center;padding:20px}}main{{background:#1a261e;border:1px solid #314638;border-radius:14px;padding:28px;width:min(100%,390px)}}h1{{margin:0 0 22px}}label,input,button{{display:block;width:100%}}label{{margin:14px 0 6px}}input,button{{font:inherit;border-radius:6px;border:1px solid #64836b;padding:10px}}input{{background:#101813;color:#e8f2e9}}button{{background:#ceefae;color:#101813;margin-top:20px;cursor:pointer}}p{{color:#ffc9b9}}</style>
-<main><h1>ATM10 sign in</h1><form method="post" action="/login"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required><button>Sign in</button></form>{f'<p role="alert">{html.escape(message)}</p>' if message else ''}</main></html>'''.encode()
+<main><h1>{pack_name()} sign in</h1><form method="post" action="/login"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required><button>Sign in</button></form>{f'<p role="alert">{html.escape(message)}</p>' if message else ''}</main></html>'''.encode()
             self.send_response(code)
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Type', 'text/html; charset=utf-8')

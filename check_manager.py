@@ -461,7 +461,16 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
                 conn.request('GET', '/', headers=headers)
                 response = conn.getresponse()
                 assert response.status == 200 and not response.getheader('WWW-Authenticate')
-                assert b'ATM10 sign in' in response.read()
+                assert b'<h1>ATM10 sign in</h1>' in response.read()
+                with patch.object(manager, 'selection', return_value={'profile': 'atm11'}):
+                    conn.request('GET', '/', headers=headers)
+                    response = conn.getresponse()
+                    assert response.status == 200
+                    signin = response.read()
+                    assert b'<h1>ATM11 sign in</h1>' in signin
+                    assert b'<h1>ATM10 sign in</h1>' not in signin
+                    assert b'ATM10 sign in' in signin[:8192]  # older updater can still probe readiness
+
                 conn.request('GET', '/console', headers=headers)
                 response = conn.getresponse()
                 assert response.status == 401
