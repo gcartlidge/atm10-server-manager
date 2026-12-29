@@ -42,3 +42,5 @@ jobs:
 # Publish optional MiniMOTD setup for ATM11 in 1.1.1.
 
 # Publish profile-aware browser titles in 1.1.2.
+
+# Publish selectable fresh server installation in 1.1.3.

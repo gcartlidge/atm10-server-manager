@@ -236,6 +236,51 @@ with TemporaryDirectory() as temp:
         assert fetch.call_count == 2
 
 
+for profile, major in [('atm10', 21), ('atm11', 25)]:
+    with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
+        root = Path(temp)
+        base = root / 'manager'
+        base.mkdir()
+        live = root / 'serverfiles'
+        archive = root / 'ServerFiles-1.0.0.zip'
+        with manager.zipfile.ZipFile(archive, 'w') as z:
+            z.writestr('startserver.sh', 'echo server')
+            z.writestr('mods/example.jar', '')
+        for name, value in {'BASE': base, 'LIVE': live, 'STATE': base / 'state.json'}.items():
+            stack.enter_context(patch.object(manager, name, value))
+        stack.enter_context(patch.object(manager.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 50*manager.GIB})()))
+        stack.enter_context(patch.object(manager.subprocess, 'run'))
+        mini = stack.enter_context(patch.object(manager, 'install_atm11_minimotd', return_value='MiniMOTD installed.'))
+        java = stack.enter_context(patch.object(manager, 'profile_java', side_effect=RuntimeError('Missing Java')))
+        config = {'port': 25565}
+        try:
+            manager.fresh_install(profile, archive, config)
+        except RuntimeError:
+            assert not manager.live_path(profile).exists()
+        else:
+            raise AssertionError('Install succeeded without required Java')
+        java.side_effect = None
+        java.return_value = f'/java{major}/bin/java'
+        manager.fresh_install(profile, archive, config)
+        java.assert_called_with(config, profile, major)
+        assert config[profile + '_java'] == f'/java{major}/bin/java'
+        assert manager.selection()['profile'] == profile
+        target = manager.live_path(profile)
+        assert manager.read_profile(profile)['version'] == '1.0.0'
+        assert (target / 'eula.txt').read_text() == 'eula=true\n'
+        assert (target / 'startserver.sh').is_file()
+        assert not (target / 'world').exists()
+        assert not manager.live_path('atm10' if profile == 'atm11' else 'atm11').exists()
+        assert mini.call_count == (1 if profile == 'atm11' else 0)
+        assert archive.is_file()
+        try:
+            manager.fresh_install(profile, archive, config)
+        except ValueError:
+            assert (target / 'startserver.sh').is_file()
+        else:
+            raise AssertionError('Fresh installer overwrote an existing server')
+
+
 changelog = '## 📦 [8.10] - 🗓️ 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
 page = b'<a href="/minecraft/modpacks/all-the-mods-10/files/123"><span>ServerFiles-8.10.zip</span></a>'
 with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(changelog), io.BytesIO(page)]):

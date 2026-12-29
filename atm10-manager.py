@@ -86,8 +86,9 @@ def save_selection(**data):
     sync_dir(BASE)
 
 
-def atm11_java(config):
-    explicit = config.get('atm11_java')
+def profile_java(config, profile, major):
+    key = profile + '_java'
+    explicit = config.get(key)
     candidates = [explicit] if explicit else [
         *(str(p) for p in sorted(Path('/usr/lib/jvm').glob('*/bin/java'))),
         shutil.which('java'),
@@ -95,11 +96,15 @@ def atm11_java(config):
     for binary in filter(None, candidates):
         try:
             result = subprocess.run([binary, '-version'], capture_output=True, text=True, timeout=5)
-            if not result.returncode and re.search(r'\bversion "25(?:[."+-])', result.stderr + result.stdout):
+            if not result.returncode and re.search(rf'\bversion "{major}(?:[."+-])', result.stderr + result.stdout):
                 return str(Path(binary).resolve())
         except (OSError, subprocess.SubprocessError):
             pass
-    raise RuntimeError('Install Java 25 for ATM11 or set atm11_java to its executable in settings.json.')
+    raise RuntimeError(f'Install Java {major} for {profile.upper()} or set {key} in settings.json.')
+
+
+def atm11_java(config):
+    return profile_java(config, 'atm11', 25)
 
 
 def uploaded_atm11():
@@ -114,7 +119,10 @@ def configure_atm11(directory, config, fresh=False):
     props = path.read_bytes().decode('latin-1') if path.is_file() else ''
     props = re.sub(r'(?m)^[ \t]*server-(?:port|ip)[ \t]*[=:].*\n?', '', props)
     # Match ATM10's bind address and port but never copy its world or other settings.
-    original = properties(LIVE / 'server.properties')
+    bind_source = LIVE / 'server.properties'
+    if not bind_source.is_file():
+        bind_source = live_path('atm11') / 'server.properties'
+    original = properties(bind_source) if bind_source.is_file() else {}
     bind = original.get('server-ip', '').strip()
     additions = f'\nserver-port={int(config["port"])}\nserver-ip={bind}\n'
     if fresh:
@@ -471,6 +479,43 @@ def extract_pack(archive, directory):
     return stage
 
 
+def fresh_install(profile, archive, config):
+    if profile not in {'atm10', 'atm11'}:
+        raise ValueError('Choose ATM10 or ATM11.')
+    match = INCOMING_ARCHIVE.fullmatch(archive.name)
+    if not match or archive.is_symlink() or not archive.is_file():
+        raise ValueError('Use the official ServerFiles-<version>.zip for the selected pack.')
+    target = live_path(profile)
+    if target.exists() or target.is_symlink() or (BASE / 'manager.py').exists():
+        raise ValueError('Fresh install cannot overwrite an existing server.')
+    if target.parent.stat().st_dev != BASE.stat().st_dev:
+        raise ValueError('Server and manager storage must be on the same filesystem.')
+    major = 25 if profile == 'atm11' else 21
+    config[profile + '_java'] = profile_java(config, profile, major)
+    notice = ''
+    with tempfile.TemporaryDirectory(prefix='fresh-pack-', dir=target.parent) as directory:
+        stage = extract_pack(archive, Path(directory))
+        initial = properties(stage / 'server.properties') if (stage / 'server.properties').is_file() else {}
+        world = initial.get('level-name', 'world')
+        if (stage / world).exists() or (stage / 'world').exists():
+            raise ValueError('The ZIP already includes a world; use a clean server pack.')
+        # Set the same defaults for either fresh profile.
+        configure_atm11(stage, config, fresh=True)
+        if profile == 'atm11':
+            notice = install_atm11_minimotd(stage, match[1])
+        write_listing_file(stage / 'eula.txt', b'eula=true\n')
+        (stage / '.atm10-managed-release').touch()
+        subprocess.run(['sync', '-f', str(stage)], check=True, timeout=300)
+        stage.rename(target)
+        sync_dir(target.parent)
+    context = PROFILE.set(profile)
+    try:
+        save({}, version=match[1], minimotd_setup=notice)
+    finally:
+        PROFILE.reset(context)
+    save_selection(profile=profile, notice=notice)
+
+
 def carry_over(stage, config):
     paths = (KEEP - {'world'}) | {config['world']} | set(config['preserve'])
     if (live_path() / MINIMOTD_DIR / 'main.conf').is_file():
@@ -753,7 +798,7 @@ def check_result(state):
     return f'Update check passed. {pack_name()} {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
-MANAGER_VERSION = "1.1.2"
+MANAGER_VERSION = "1.1.3"
 MANAGER_REPO = 'gcartlidge/atm10-server-manager'
 MANAGER_CHECK_SECONDS = 15 * 60
 
@@ -1864,7 +1909,7 @@ def dashboard(config, admin=False):
 <p>Both profiles use the same port. Switching requires the active server to be empty.</p>
 <p role="status">{html.escape(progress_text)}</p>
 <form method="post" action="/control"><input type="hidden" name="token" value="{token}">{eula}
-<button name="action" value="switch-{other}">Switch to {other.upper()}</button></form>
+<button name="action" value="switch-{other}"{" disabled" if other == "atm10" and not live_path("atm10").is_dir() else ""}>Switch to {other.upper()}</button></form>
 <p>{staged} <a href="{AT11_PROJECT}/files/all">Official ATM11 files</a></p>
 <form class="pack-upload" data-profile="atm11" data-token="{token}" data-upload-id="{nonce}">
 <label for="atm11-zip">Official ATM11 ServerFiles ZIP</label><input id="atm11-zip" type="file" accept=".zip,application/zip" required>
@@ -2066,11 +2111,13 @@ refreshConsole();
 
 def launch():
     PROFILE.set(selection()['profile'])
-    if pack() == 'atm11':
-        java = atm11_java(read(CONFIG))
+    config = read(CONFIG)
+    java = (atm11_java(config) if pack() == 'atm11' else
+            profile_java(config, 'atm10', 21) if config.get('atm10_java') else None)
+    if java:
         os.environ['JAVA_HOME'] = str(Path(java).parent.parent)
         os.environ['PATH'] = str(Path(java).parent) + os.pathsep + os.environ.get('PATH', '')
-        os.environ['ATM11_RESTART'] = 'false'
+    os.environ['ATM11_RESTART'] = 'false'
     os.chdir(live_path())
     # The service manager handles restarts. Never let the pack launcher loop on stop.
     os.environ['ATM10_RESTART'] = 'false'

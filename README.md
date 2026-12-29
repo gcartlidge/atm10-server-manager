@@ -122,3 +122,18 @@ The ATM11 world, version state, uploaded ZIPs, and backups are separate.
 ATM11 upgrades are manual, using a newer uploaded ATM11 ZIP or the configured
 CurseForge API key. The journal is shared by both profiles. Existing ATM10
 auto-update settings still apply to ATM10 only.
+
+### Fresh installation from a server ZIP
+
+On a machine without either server profile, run `bash install-atm10-manager.sh`
+interactively as the Minecraft service user (no version argument). Choose
+ATM10 or ATM11, provide the path to the corresponding official server ZIP
+already on the machine, and accept the Minecraft EULA. The installer checks
+for Java 21 (ATM10) or Java 25 (ATM11) and records that executable for the
+selected profile without changing the system default. It keeps the original
+ZIP and starts the selected server as a fresh world. ATM11-only installs do
+not require an ATM10 directory.
+
+Existing installs bypass these prompts and retain their selected profile,
+worlds and configured settings. A ZIP filename does not identify its pack:
+download the server files from the matching official CurseForge project.

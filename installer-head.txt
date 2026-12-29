@@ -7,17 +7,34 @@ if [[ $(id -u) == 0 ]]; then
     exit 1
 fi
 
-for command in python3 java systemctl loginctl ss; do
+for command in python3 systemctl loginctl ss; do
     command -v "$command" >/dev/null || { printf 'Missing command: %s\n' "$command" >&2; exit 1; }
 done
 
 base="$HOME/.local/share/atm10-manager"
 units="$HOME/.config/systemd/user"
 live="$HOME/serverfiles"
-test -d "$live" && test ! -L "$live" && test -f "$live/run.sh" && test -f "$live/server.properties" || {
-    printf '%s\n' 'Expected the existing ATM10 installation at ~/serverfiles.' >&2
-    exit 1
-}
+fresh_pack=''
+archive=''
+if [[ ! -e "$live" && ! -L "$live" && ! -e "${live}-atm11" && ! -L "${live}-atm11" && ! -e "$base/manager.py" ]]; then
+    if [[ ! -t 0 || $# -ne 0 ]]; then
+        printf '%s\n' 'For a fresh setup, run the installer interactively without a version argument.' >&2
+        exit 1
+    fi
+    read -r -p 'Fresh install: choose ATM10 [10] or ATM11 [11]: ' choice
+    case "$choice" in
+        10|ATM10|atm10) fresh_pack=atm10 ;;
+        11|ATM11|atm11) fresh_pack=atm11 ;;
+        *) printf '%s\n' 'Choose 10 or 11.' >&2; exit 1 ;;
+    esac
+    read -r -p "Path to the official ${fresh_pack^^} ServerFiles ZIP: " archive
+    if [[ ! -f "$archive" || -L "$archive" ]]; then
+        printf '%s\n' 'Select a regular server ZIP already on this machine.' >&2
+        exit 1
+    fi
+    read -r -p 'Accept the Minecraft EULA (https://www.minecraft.net/eula)? [y/N] ' eula
+    [[ $eula == y || $eula == Y || $eula == yes ]] || exit 1
+fi
 
 if [[ $(systemctl show atm10.service -p LoadState --value) != not-found ]]; then
     printf '%s\n' 'A system-wide atm10.service already exists. Ask for migration instructions before running this installer.' >&2
@@ -35,7 +52,7 @@ if [[ ${1-} && ! ${1-} =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
 fi
 
 mkdir -p "$base" "$units"
-test "$(stat -c '%d' "$base")" = "$(stat -c '%d' "$live")" || {
+test "$(stat -c '%d' "$base")" = "$(stat -c '%d' "$HOME")" || {
     printf '%s\n' 'The server and update storage must be on the same filesystem.' >&2
     exit 1
 }

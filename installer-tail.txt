@@ -1,7 +1,7 @@
 ATM10_MANAGER_PYTHON
 python3 -m py_compile "$base/manager.py.new"
 
-python3 - "$base" "$live" "${1-}" <<'PY'
+python3 - "$base" "$live" "${1-}" "$fresh_pack" "$archive" <<'PY'
 import json
 import hashlib
 from getpass import getpass
@@ -21,6 +21,15 @@ loader.exec_module(manager)
 config_file = base / 'settings.json'
 state_file = base / 'state.json'
 auth_file = base / 'dashboard-auth.json'
+fresh, archive = sys.argv[4:6]
+selected = manager.selection()['profile']
+current = manager.live_path(selected)
+if not fresh and (current.is_symlink() or not current.is_dir()
+                  or not (current / 'server.properties').is_file()
+                  or not any((current / name).is_file() for name in ('run.sh', 'startserver.sh'))):
+    sys.exit(f'Existing {selected.upper()} install not found at {current}. No server files changed.')
+if not fresh and current.stat().st_dev != base.stat().st_dev:
+    sys.exit('The server and update storage must be on the same filesystem.')
 public_host = None
 if not auth_file.exists():
     try:
@@ -42,8 +51,16 @@ if not auth_file.exists():
     digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 600_000)
     with auth_file.open('x') as output:
         json.dump(dict(username=username, salt=salt.hex(), hash=digest.hex()), output)
-props = manager.properties(live / 'server.properties')
-if not config_file.exists():
+if fresh:
+    config = dict(world='world', port=25565, status_host='127.0.0.1', timezone='Europe/London',
+                  maintenance_start=3, maintenance_end=6, hang_restart=True, preserve=[])
+    try:
+        manager.fresh_install(fresh, Path(archive).expanduser(), config)
+    except (OSError, RuntimeError, ValueError, manager.zipfile.BadZipFile, manager.subprocess.SubprocessError) as error:
+        sys.exit(f'Fresh setup failed: {error}')
+    manager.write_listing_file(config_file, (json.dumps(config, indent=2) + '\n').encode())
+elif not config_file.exists():
+    props = manager.properties(current / 'server.properties')
     config = dict(world=props.get('level-name', 'world'), port=int(props.get('server-port', 25565)),
                   status_host=props.get('server-ip') or '127.0.0.1', timezone='Europe/London',
                   maintenance_start=3, maintenance_end=6, hang_restart=True, preserve=[])
@@ -99,7 +116,7 @@ StartLimitIntervalSec=15min
 StartLimitBurst=3
 
 [Service]
-WorkingDirectory=%h/serverfiles
+WorkingDirectory=%h
 ExecStart=/usr/bin/python3 %h/.local/share/atm10-manager/manager.py launch
 Environment=ATM10_RESTART=false
 Restart=always
