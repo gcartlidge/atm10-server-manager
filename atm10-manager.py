@@ -153,6 +153,46 @@ def rollback_switch(config, transition):
         start()
 
 
+ATM11_MINIMOTD_VERSION = 'iOfZT6kW'
+ATM11_MINIMOTD_PROJECT = '16vhQOQN'
+
+
+def install_atm11_minimotd(stage, pack_version):
+    mods = stage / 'mods'
+    if any('minimotd' in p.name.lower() and p.suffix.lower() == '.jar' for p in mods.iterdir()):
+        return 'MiniMOTD already present.'
+    if pack_version != '1.0.0':
+        return 'MiniMOTD skipped: automatic install is verified only for ATM11 1.0.0.'
+    try:
+        agent = {'User-Agent': 'gcartlidge/atm10-server-manager (GitHub)'}
+        metadata = Request(f'https://api.modrinth.com/v2/version/{ATM11_MINIMOTD_VERSION}', headers=agent)
+        with urlopen(metadata, timeout=10) as response:
+            info = json.loads(response.read(128 * 1024))
+        if (info['id'] != ATM11_MINIMOTD_VERSION or info['project_id'] != ATM11_MINIMOTD_PROJECT
+                or 'neoforge' not in info['loaders'] or '26.1.2' not in info['game_versions']):
+            raise ValueError('Unexpected MiniMOTD metadata.')
+        artifact = next(item for item in info['files'] if item['primary'])
+        url, name, size = artifact['url'], artifact['filename'], artifact['size']
+        parsed = urlparse(url)
+        expected = artifact['hashes']['sha512']
+        if (parsed.scheme != 'https' or parsed.netloc != 'cdn.modrinth.com'
+                or not re.fullmatch(r'minimotd-neoforge[-A-Za-z0-9_.]*\.jar', name, re.I)
+                or not parsed.path.endswith('/' + name) or not 0 < size <= 16 * 1024**2
+                or not re.fullmatch('[a-f0-9]{128}', expected)):
+            raise ValueError('Unexpected MiniMOTD download metadata.')
+        with urlopen(Request(url, headers=agent), timeout=20) as response:
+            if urlparse(response.geturl()).netloc != 'cdn.modrinth.com':
+                raise ValueError('Unexpected MiniMOTD download host.')
+            data = response.read(size + 1)
+        if len(data) != size or hashlib.sha512(data).hexdigest() != expected:
+            raise ValueError('MiniMOTD checksum or size did not match.')
+        write_listing_file(mods / name, data)
+        return 'MiniMOTD installed.'
+    except (OSError, ValueError, TypeError, KeyError, StopIteration, HTTPException) as error:
+        print(f'Optional ATM11 MiniMOTD install failed: {error}', file=sys.stderr)
+        return 'MiniMOTD download failed; ATM11 can still start.'
+
+
 def switch_profile(config, state, target):
     previous = pack()
     if target not in {'atm10', 'atm11'} or target == previous:
@@ -180,11 +220,12 @@ def switch_profile(config, state, target):
                 with tempfile.TemporaryDirectory(prefix='atm11-setup-', dir=other.parent) as folder:
                     stage = extract_pack(archive, Path(folder))
                     configure_atm11(stage, config, fresh=True)
+                    minimotd_notice = install_atm11_minimotd(stage, release_version)
                     write_listing_file(stage / 'eula.txt', b'eula=true\n')
                     (stage / '.atm10-managed-release').touch()
                     subprocess.run(['sync', '-f', str(stage)], check=True, timeout=300)
                     # Record the version before moving in the staged directory.
-                    save(other_state, version=release_version)
+                    save(other_state, version=release_version, minimotd_setup=minimotd_notice)
                     stage.rename(other)
                     sync_dir(other.parent)
             finally:
@@ -214,7 +255,8 @@ def switch_profile(config, state, target):
         save_selection(**transition)
         start()
         await_profile(config)
-        save_selection(profile=target, notice=f'Switched to {target.upper()}.')
+        extra = other_state.get('minimotd_setup', '') if target == 'atm11' else ''
+        save_selection(profile=target, notice=f'Switched to {target.upper()}. {extra}'.strip())
     except Exception:
         rollback_switch(config, transition)
         raise
@@ -711,7 +753,7 @@ def check_result(state):
     return f'Update check passed. {pack_name()} {latest} is listed. Its server ZIP has yet to be confirmed.'
 
 
-MANAGER_VERSION = "1.1.0"
+MANAGER_VERSION = "1.1.1"
 MANAGER_REPO = 'gcartlidge/atm10-server-manager'
 MANAGER_CHECK_SECONDS = 15 * 60
 

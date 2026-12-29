@@ -38,3 +38,5 @@ jobs:
 # Publish the crash reports viewer in 1.0.9.
 
 # Publish ATM11 profile support in 1.1.0.
+
+# Publish optional MiniMOTD setup for ATM11 in 1.1.1.

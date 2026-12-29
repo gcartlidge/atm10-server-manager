@@ -172,6 +172,7 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
     stack.enter_context(patch.object(manager, 'STATE', base / 'state.json'))
     stack.enter_context(patch.object(manager.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 50*manager.GIB})()))
     stack.enter_context(patch.object(manager.subprocess, 'run'))
+    stack.enter_context(patch.object(manager, 'install_atm11_minimotd', return_value='MiniMOTD installed.'))
     stack.enter_context(patch.object(manager, 'atm11_java', return_value='/java25/bin/java'))
     stack.enter_context(patch.object(manager, 'minecraft_port_open', return_value=False))
     archive = base / 'incoming-atm11' / 'ServerFiles-1.0.0.zip'
@@ -214,6 +215,25 @@ with TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
             raise AssertionError('Failed profile startup did not roll back')
     finally:
         manager.PROFILE.reset(context)
+
+
+with TemporaryDirectory() as temp:
+    stage = Path(temp)
+    (stage / 'mods').mkdir()
+    jar = b'fixture'
+    filename = 'minimotd-neoforge-2.2.3.jar'
+    url = 'https://cdn.modrinth.com/data/16vhQOQN/versions/iOfZT6kW/' + filename
+    metadata = {'id': 'iOfZT6kW', 'project_id': '16vhQOQN', 'loaders': ['neoforge'],
+                'game_versions': ['26.1.2'], 'files': [{'primary': True, 'filename': filename,
+                'url': url, 'size': len(jar), 'hashes': {'sha512': manager.hashlib.sha512(jar).hexdigest()}}]}
+    response = io.BytesIO(jar)
+    response.geturl = lambda: url
+    with patch.object(manager, 'urlopen', side_effect=[io.BytesIO(json.dumps(metadata).encode()), response]) as fetch:
+        assert manager.install_atm11_minimotd(stage, '1.0.0') == 'MiniMOTD installed.'
+        assert (stage / 'mods' / filename).read_bytes() == jar
+        assert all(not call.args[0].has_header('Authorization') for call in fetch.call_args_list)
+        assert manager.install_atm11_minimotd(stage, '1.0.0') == 'MiniMOTD already present.'
+        assert fetch.call_count == 2
 
 
 changelog = '## 📦 [8.10] - 🗓️ 2026-11-29\n## 📦 8.9 - 2026-11-28'.encode()
